@@ -1,0 +1,471 @@
+// SPDX-FileCopyrightText: The go-erofs Authors
+// SPDX-FileCopyrightText: 2026 Philip Eklöf
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package erofs
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"path"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Stat is an inode, as the Sys of the fs.FileInfo of an entry gives it.
+type Stat struct {
+	// Mode is the inode's mode, as of fs.FileMode, with its type.
+	Mode fs.FileMode
+	// UnixMode is the mode as the image records it, of Linux's bits.
+	UnixMode uint16
+	Size     int64
+	// InodeLayout is how the data is stored: 0 and 2 uncompressed, 1 and 3
+	// compressed, and 4 in chunks.
+	InodeLayout uint8
+	// Rdev is the device number of a device, encoded as Linux's dev_t.
+	Rdev uint64
+	// Ino is the nid of the inode, which hard links share.
+	Ino      uint64
+	UID, GID uint32
+	Mtime    int64
+	MtimeNs  uint32
+	Nlink    uint32
+	// Xattrs are the extended attributes, by name, or nil of none.
+	Xattrs map[string]string
+}
+
+// maxSymlinks is how many symlinks a path is followed through, as
+// Linux's 40.
+const maxSymlinks = 40
+
+// maxSymlinkSize is the longest symlink target read, as Linux's
+// PATH_MAX.
+const maxSymlinkSize = 4096
+
+// root returns the root directory's inode.
+func (f *FS) root() (*inode, error) {
+	return f.inode(f.rootNid)
+}
+
+// resolve returns the inode at name, a path valid for fs.FS, and its
+// base name, following symlinks on the way, and at the end with follow.
+// A symlink's absolute target is from the root of the image.
+func (f *FS) resolve(op, name string, follow bool) (*inode, string, error) {
+	if !fs.ValidPath(name) {
+		return nil, "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
+	}
+	fail := func(err error) (*inode, string, error) {
+		return nil, "", &fs.PathError{Op: op, Path: name, Err: err}
+	}
+	vi, err := f.root()
+	if err != nil {
+		return fail(err)
+	}
+	if name == "." {
+		return vi, ".", nil
+	}
+	// rest are the components left, and dir the path of vi.
+	rest := strings.Split(name, "/")
+	var dir []string
+	links := 0
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		if vi.mode&modeTypeMask != modeDir {
+			return fail(ErrNotDirectory)
+		}
+		switch part {
+		case ".", "":
+			continue
+		case "..":
+			if len(dir) > 0 {
+				dir = dir[:len(dir)-1]
+			}
+			if vi, err = f.walk(dir); err != nil {
+				return fail(err)
+			}
+			continue
+		}
+		e, err := lookup(vi, part)
+		if err != nil {
+			return fail(err)
+		}
+		next, err := f.inode(e.nid)
+		if err != nil {
+			return fail(err)
+		}
+		if next.mode&modeTypeMask == modeSymlink && (follow || len(rest) > 0) {
+			links++
+			if links > maxSymlinks {
+				return fail(ErrLoop)
+			}
+			target, err := readLink(next)
+			if err != nil {
+				return fail(err)
+			}
+			if target == "" {
+				return fail(fs.ErrNotExist)
+			}
+			if path.IsAbs(target) {
+				dir = nil
+				if vi, err = f.root(); err != nil {
+					return fail(err)
+				}
+			}
+			rest = append(strings.Split(target, "/"), rest...)
+			continue
+		}
+		vi = next
+		dir = append(dir, part)
+	}
+	base := path.Base(name)
+	return vi, base, nil
+}
+
+// walk returns the directory at the path dir, of components each a
+// directory, as resolve found them.
+func (f *FS) walk(dir []string) (*inode, error) {
+	vi, err := f.root()
+	for _, part := range dir {
+		if err != nil {
+			return nil, err
+		}
+		var e dirent
+		if e, err = lookup(vi, part); err != nil {
+			return nil, err
+		}
+		vi, err = f.inode(e.nid)
+	}
+	return vi, err
+}
+
+// readLink returns the target of a symlink.
+func readLink(vi *inode) (string, error) {
+	if err := vi.checkSymlinkSize(); err != nil {
+		return "", err
+	}
+	b := make([]byte, vi.size)
+	if _, err := (&dataReader{vi: vi}).ReadAt(b, 0); err != nil && err != io.EOF {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func (vi *inode) checkSymlinkSize() error {
+	if vi.mode&modeTypeMask == modeSymlink && vi.size > maxSymlinkSize {
+		return errCorrupt("symlink target of %d bytes", vi.size)
+	}
+	return nil
+}
+
+// Open opens the file at name, following symlinks. A directory's
+// fs.File is an fs.ReadDirFile, and a file's an io.ReaderAt and
+// io.Seeker too.
+func (f *FS) Open(name string) (fs.File, error) {
+	vi, base, err := f.resolve("open", name, true)
+	if err != nil {
+		return nil, err
+	}
+	return newFile(vi, base), nil
+}
+
+// Stat returns the fs.FileInfo of the file at name, following symlinks.
+func (f *FS) Stat(name string) (fs.FileInfo, error) {
+	vi, base, err := f.resolve("stat", name, true)
+	if err != nil {
+		return nil, err
+	}
+	return stat(vi, base, "stat", name)
+}
+
+// Lstat returns the fs.FileInfo of the file at name, not following a
+// symlink there.
+func (f *FS) Lstat(name string) (fs.FileInfo, error) {
+	vi, base, err := f.resolve("lstat", name, false)
+	if err != nil {
+		return nil, err
+	}
+	return stat(vi, base, "lstat", name)
+}
+
+// ReadLink returns the target of the symlink at name.
+func (f *FS) ReadLink(name string) (string, error) {
+	vi, _, err := f.resolve("readlink", name, false)
+	if err != nil {
+		return "", err
+	}
+	if vi.mode&modeTypeMask != modeSymlink {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
+	}
+	target, err := readLink(vi)
+	if err != nil {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
+	}
+	return target, nil
+}
+
+// ReadDir returns the entries of the directory at name, sorted by name.
+func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
+	vi, _, err := f.resolve("readdir", name, true)
+	if err != nil {
+		return nil, err
+	}
+	if vi.mode&modeTypeMask != modeDir {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: ErrNotDirectory}
+	}
+	ents, err := dirEntries(vi)
+	if err != nil {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
+	}
+	return ents, nil
+}
+
+// ReadFile returns the contents of the file at name.
+func (f *FS) ReadFile(name string) ([]byte, error) {
+	vi, _, err := f.resolve("read", name, true)
+	if err != nil {
+		return nil, err
+	}
+	if vi.mode&modeTypeMask == modeDir {
+		return nil, &fs.PathError{Op: "read", Path: name, Err: ErrIsDirectory}
+	}
+	// Read as io.ReadAll does, as of a size the data may not have.
+	b, err := io.ReadAll(io.NewSectionReader(&dataReader{vi: vi}, 0, int64(vi.size)))
+	if err != nil {
+		return nil, &fs.PathError{Op: "read", Path: name, Err: err}
+	}
+	return b, nil
+}
+
+// dirEntries returns the entries of a directory, sorted by name.
+func dirEntries(vi *inode) ([]fs.DirEntry, error) {
+	ents, err := readDir(vi)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]fs.DirEntry, len(ents))
+	for i, e := range ents {
+		out[i] = &DirEntry{fsys: vi.fsys, e: e}
+	}
+	slices.SortFunc(out, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return out, nil
+}
+
+// stat returns the fs.FileInfo of vi, named base, with its xattrs.
+func stat(vi *inode, base, op, name string) (fs.FileInfo, error) {
+	info, err := newFileInfo(vi, base)
+	if err != nil {
+		return nil, &fs.PathError{Op: op, Path: name, Err: err}
+	}
+	return info, nil
+}
+
+// fileInfo is the fs.FileInfo of an inode.
+type fileInfo struct {
+	name string
+	st   *Stat
+}
+
+func newFileInfo(vi *inode, name string) (*fileInfo, error) {
+	attrs, err := vi.xattrs()
+	if err != nil {
+		return nil, err
+	}
+	return &fileInfo{name: name, st: &Stat{
+		Mode:        goMode(vi.mode),
+		UnixMode:    vi.mode,
+		Size:        int64(vi.size),
+		InodeLayout: vi.layout,
+		Rdev:        uint64(vi.rdev),
+		Ino:         vi.nid,
+		UID:         vi.uid,
+		GID:         vi.gid,
+		Mtime:       vi.mtime,
+		MtimeNs:     vi.mtimeNsec,
+		Nlink:       vi.nlink,
+		Xattrs:      attrs,
+	}}, nil
+}
+
+func (fi *fileInfo) Name() string       { return fi.name }
+func (fi *fileInfo) Size() int64        { return fi.st.Size }
+func (fi *fileInfo) Mode() fs.FileMode  { return fi.st.Mode }
+func (fi *fileInfo) IsDir() bool        { return fi.st.Mode.IsDir() }
+func (fi *fileInfo) Sys() any           { return fi.st }
+func (fi *fileInfo) ModTime() time.Time { return time.Unix(fi.st.Mtime, int64(fi.st.MtimeNs)) }
+
+// goMode returns the fs.FileMode of a mode of Linux's bits.
+func goMode(mode uint16) fs.FileMode {
+	m := fs.FileMode(mode & 0o777)
+	switch mode & modeTypeMask {
+	case modeDir:
+		m |= fs.ModeDir
+	case modeChar:
+		m |= fs.ModeDevice | fs.ModeCharDevice
+	case modeBlock:
+		m |= fs.ModeDevice
+	case modeFIFO:
+		m |= fs.ModeNamedPipe
+	case modeSocket:
+		m |= fs.ModeSocket
+	case modeSymlink:
+		m |= fs.ModeSymlink
+	}
+	if mode&0o4000 != 0 {
+		m |= fs.ModeSetuid
+	}
+	if mode&0o2000 != 0 {
+		m |= fs.ModeSetgid
+	}
+	if mode&0o1000 != 0 {
+		m |= fs.ModeSticky
+	}
+	return m
+}
+
+// DirEntry is an entry returned by ReadDir. Its name is kept as stored in
+// the image, including names that aren't valid UTF-8.
+type DirEntry struct {
+	fsys *FS
+	e    dirent
+}
+
+func (d *DirEntry) Name() string      { return d.e.name }
+func (d *DirEntry) IsDir() bool       { return d.e.ftype == ftDirectory }
+func (d *DirEntry) Type() fs.FileMode { return fileMode(d.e.ftype) }
+
+func (d *DirEntry) Info() (fs.FileInfo, error) {
+	vi, err := d.fsys.inode(d.e.nid)
+	if err != nil {
+		return nil, err
+	}
+	return newFileInfo(vi, d.e.name)
+}
+
+// Open opens the entry directly, even if its name is not a valid fs.FS
+// path. Reading a symlink opened this way returns its target.
+func (d *DirEntry) Open() (fs.File, error) {
+	vi, err := d.fsys.inode(d.e.nid)
+	if err == nil {
+		err = vi.checkSymlinkSize()
+	}
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: d.Name(), Err: err}
+	}
+	return newFile(vi, d.Name()), nil
+}
+
+func (d *DirEntry) String() string { return fs.FormatDirEntry(d) }
+
+// file is an open file or directory.
+type file struct {
+	vi   *inode
+	name string
+	r    dataReader
+	off  int64
+	// ents are a directory's entries left for ReadDir, once read.
+	ents []fs.DirEntry
+	read bool
+}
+
+func newFile(vi *inode, name string) *file {
+	return &file{vi: vi, name: name, r: dataReader{vi: vi}}
+}
+
+// errClosed is of a file used once closed.
+var errClosed = errors.New("file already closed")
+
+func (f *file) Stat() (fs.FileInfo, error) {
+	if f.vi == nil {
+		return nil, errClosed
+	}
+	return newFileInfo(f.vi, f.name)
+}
+
+func (f *file) Read(p []byte) (int, error) {
+	n, err := f.ReadAt(p, f.off)
+	f.off += int64(n)
+	if err == io.EOF && n > 0 {
+		err = nil
+	}
+	return n, err
+}
+
+// ReadAt reads the file's data at off.
+func (f *file) ReadAt(p []byte, off int64) (int, error) {
+	switch {
+	case f.vi == nil:
+		return 0, errClosed
+	case f.vi.mode&modeTypeMask == modeDir:
+		return 0, &fs.PathError{Op: "read", Path: f.name, Err: ErrIsDirectory}
+	}
+	return f.r.ReadAt(p, off)
+}
+
+// Seek sets where Read reads next.
+func (f *file) Seek(offset int64, whence int) (int64, error) {
+	if f.vi == nil {
+		return 0, errClosed
+	}
+	switch whence {
+	case io.SeekCurrent:
+		offset += f.off
+	case io.SeekEnd:
+		offset += int64(f.vi.size)
+	}
+	if offset < 0 {
+		return 0, &fs.PathError{Op: "seek", Path: f.name, Err: fs.ErrInvalid}
+	}
+	f.off = offset
+	return offset, nil
+}
+
+// ReadDir returns the next n entries of a directory, sorted by name, as
+// fs.ReadDirFile does.
+func (f *file) ReadDir(n int) ([]fs.DirEntry, error) {
+	if f.vi == nil {
+		return nil, errClosed
+	}
+	if f.vi.mode&modeTypeMask != modeDir {
+		return nil, &fs.PathError{Op: "readdir", Path: f.name, Err: ErrNotDirectory}
+	}
+	if !f.read {
+		ents, err := dirEntries(f.vi)
+		if err != nil {
+			return nil, &fs.PathError{Op: "readdir", Path: f.name, Err: err}
+		}
+		f.ents, f.read = ents, true
+	}
+	if n <= 0 {
+		ents := f.ents
+		f.ents = nil
+		return ents, nil
+	}
+	if len(f.ents) == 0 {
+		return nil, io.EOF
+	}
+	n = min(n, len(f.ents))
+	ents := f.ents[:n]
+	f.ents = f.ents[n:]
+	return ents, nil
+}
+
+func (f *file) Close() error {
+	if f.vi == nil {
+		return errClosed
+	}
+	f.vi = nil
+	return nil
+}
+
+var (
+	_ fs.StatFS     = (*FS)(nil)
+	_ fs.ReadDirFS  = (*FS)(nil)
+	_ fs.ReadFileFS = (*FS)(nil)
+	_ fs.ReadLinkFS = (*FS)(nil)
+	_ io.ReaderAt   = (*file)(nil)
+	_ io.Seeker     = (*file)(nil)
+)

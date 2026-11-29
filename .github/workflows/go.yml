@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Philip Eklöf
+#
+# SPDX-License-Identifier: CC0-1.0
+
+---
+name: Go
+on: ["push", "pull_request"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The tests of mkfs.erofs fail instead of being skipped without it.
+    env:
+      EROFS_REQUIRE_TOOLS: 1
+      EROFS_MKFS: ${{ github.workspace }}/erofs-utils/mkfs/mkfs.erofs
+    steps:
+      - uses: actions/checkout@v5
+
+      # A release of erofs-utils with every compressor, newer than
+      # distributions have, for the images of its newer features.
+      - name: Build mkfs.erofs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config \
+            liblz4-dev liblzma-dev libzstd-dev zlib1g-dev uuid-dev
+          git clone --depth 1 --branch v1.9.4 \
+            https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git
+          cd erofs-utils
+          # Its fix of a crash on --compress-hints, after v1.9.4.
+          curl -fsSL "https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/patch/?id=8e6d02ab628d0e1b643a17bc28e86df4d27b5f1b" |
+            git apply
+          ./autogen.sh
+          ./configure --with-libzstd
+          make -j"$(nproc)"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.4"
+
+      - name: Vet
+        run: make vet
+
+      - name: Test
+        run: make test

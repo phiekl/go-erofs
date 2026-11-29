@@ -1,0 +1,329 @@
+// SPDX-FileCopyrightText: The go-erofs Authors
+// SPDX-FileCopyrightText: 2026 Philip Eklöf
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Package erofs reads EROFS images through [io/fs], compressed or not.
+//
+// [Open] reads an image's superblock and returns an [FS]. Its files are read
+// as Linux reads them: compressed ones decompressed, chunks read from the
+// extra devices given with [WithExtraDevices], and holes as zeros. The
+// [fs.FileInfo] of an entry gives its inode as a [*Stat] from Sys.
+//
+// Changed from the EROFS project's [go-erofs], which reads uncompressed
+// images only: the writer is left out, compressed files are read, and newer
+// format features are known.
+//
+// [go-erofs]: https://github.com/erofs/go-erofs
+package erofs
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"sync"
+)
+
+var (
+	// ErrInvalid is of an image whose data is invalid, as a corrupt one.
+	// It is wrapped with more details.
+	ErrInvalid = fs.ErrInvalid
+
+	// ErrInvalidSuperblock is of data that isn't an EROFS superblock.
+	ErrInvalidSuperblock = fmt.Errorf("invalid super block: %w", ErrInvalid)
+
+	// ErrNotImplemented is of a feature of the format that isn't read, as
+	// a newer one.
+	ErrNotImplemented = errors.New("not implemented")
+
+	// ErrNotDirectory is of a path through something not a directory.
+	ErrNotDirectory = errors.New("not a directory")
+
+	// ErrIsDirectory is of reading a directory as a file.
+	ErrIsDirectory = errors.New("is a directory")
+
+	// ErrLoop is of a path through too many symlinks.
+	ErrLoop = fmt.Errorf("too many symlinks: %w", ErrInvalid)
+
+	// ErrNoDevice is of data on an extra device that wasn't given.
+	ErrNoDevice = errors.New("extra device not given")
+)
+
+// errCorrupt returns an error of invalid data, said by the format and its
+// arguments.
+func errCorrupt(format string, args ...any) error {
+	return fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), ErrInvalid)
+}
+
+type options struct {
+	extraDevices []io.ReaderAt
+}
+
+// OpenOpt is an option of Open.
+type OpenOpt func(*options)
+
+// WithExtraDevices gives the extra devices of the image, in the order of
+// its device table, which chunks and blobs are read from.
+func WithExtraDevices(devices ...io.ReaderAt) OpenOpt {
+	return func(o *options) {
+		o.extraDevices = append(o.extraDevices, devices...)
+	}
+}
+
+// FS is an EROFS image. Its methods are safe for concurrent use, while
+// each file it opens is read by one goroutine at a time.
+type FS struct {
+	r       io.ReaderAt
+	blkBits uint
+	compat  uint32
+	// incompat is the features needed to read the image.
+	incompat uint32
+	rootNid  uint64
+	// packedNid is the nid of the packed inode, of fragments, or 0, and
+	// metaboxNid of the metabox inode, of the inodes whose nids have
+	// nidMetaboxBit set, or 0.
+	packedNid, metaboxNid     uint64
+	metaBlkAddr, xattrBlkAddr uint64
+	// Compact inodes record their mtimes from epoch, all with fixedNsec.
+	epoch     int64
+	fixedNsec uint32
+	// algs has the bits of the compression algorithms the image uses.
+	algs         uint16
+	prefixStart  uint32
+	prefixCount  uint8
+	devices      []device
+	deviceIDMask uint16
+
+	prefixesOnce sync.Once
+	prefixes     []longPrefix
+	prefixesErr  error
+
+	packed  sharedData
+	metabox sharedData
+}
+
+// device is an extra device of the image, of blocks blocks, mapped from
+// the block uniaddr of the image if that isn't 0.
+type device struct {
+	r               io.ReaderAt
+	blocks, uniaddr uint64
+}
+
+// Open reads the superblock of the EROFS image in r, of which it reads
+// every file as needed. The image is left open, as Close is the caller's.
+func Open(r io.ReaderAt, opts ...OpenOpt) (*FS, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	sb := make([]byte, superMaxSize)
+	if n, err := r.ReadAt(sb, superOffset); n < superBaseSize {
+		if err == nil || err == io.EOF {
+			return nil, fmt.Errorf("image too short for a super block: %w", ErrInvalidSuperblock)
+		}
+		return nil, err
+	}
+	le := binary.LittleEndian
+	if le.Uint32(sb) != superMagic {
+		return nil, fmt.Errorf("no EROFS magic number: %w", ErrInvalidSuperblock)
+	}
+	f := &FS{
+		r:            r,
+		blkBits:      uint(sb[12]),
+		compat:       le.Uint32(sb[8:]),
+		incompat:     le.Uint32(sb[80:]),
+		metaBlkAddr:  uint64(le.Uint32(sb[40:])),
+		xattrBlkAddr: uint64(le.Uint32(sb[44:])),
+		epoch:        int64(le.Uint64(sb[24:])),
+		fixedNsec:    le.Uint32(sb[32:]),
+		prefixCount:  sb[91],
+		prefixStart:  le.Uint32(sb[92:]),
+		packedNid:    le.Uint64(sb[96:]),
+	}
+	if f.blkBits < minBlockBits || f.blkBits > maxBlockBits {
+		return nil, fmt.Errorf("unsupported block size bits %d: %w", f.blkBits, ErrInvalidSuperblock)
+	}
+	if unknown := f.incompat &^ featureIncompatAll; unknown != 0 {
+		return nil, fmt.Errorf("unsupported incompatible features 0x%x: %w", unknown, ErrNotImplemented)
+	}
+	size := superBaseSize + int(sb[13])*superSlotSize
+	if f.compat&featureCompatSuperChecksum != 0 {
+		if err := f.checkChecksum(le.Uint32(sb[4:])); err != nil {
+			return nil, err
+		}
+	}
+	// Fields past the size are reserved, as of an older image.
+	clear(sb[min(size, len(sb)):])
+	f.rootNid = uint64(le.Uint16(sb[14:]))
+	if f.incompat&featureIncompat48Bit != 0 {
+		if nid := le.Uint64(sb[112:]); nid != 0 {
+			f.rootNid = nid
+		}
+	}
+	if f.packedNid>>nidMetaboxBit != 0 {
+		return nil, fmt.Errorf("packed inode in the metabox: %w", ErrInvalidSuperblock)
+	}
+	if f.incompat&featureIncompatMetabox != 0 {
+		if size <= 128 {
+			return nil, fmt.Errorf("metabox without its nid: %w", ErrInvalidSuperblock)
+		}
+		f.metaboxNid = le.Uint64(sb[128:])
+		if f.metaboxNid>>nidMetaboxBit != 0 {
+			return nil, fmt.Errorf("metabox inode in the metabox: %w", ErrInvalidSuperblock)
+		}
+	}
+	if err := f.readCompression(sb); err != nil {
+		return nil, err
+	}
+	if err := f.readDevices(sb, o.extraDevices); err != nil {
+		return nil, err
+	}
+	f.packed = sharedData{fsys: f, nid: f.packedNid, what: "packed inode"}
+	f.metabox = sharedData{fsys: f, nid: f.metaboxNid, what: "metabox inode", zeroNid: true}
+	return f, nil
+}
+
+// checkChecksum checks the super block's block against its checksum,
+// sum, as Linux does: from after the checksum to the end of the block,
+// or of 1024 bytes if the block is no longer.
+func (f *FS) checkChecksum(sum uint32) error {
+	n := 1 << f.blkBits
+	if n > superOffset {
+		n -= superOffset
+	}
+	n -= 8
+	data := make([]byte, n)
+	if _, err := f.r.ReadAt(data, superOffset+8); err != nil {
+		return fmt.Errorf("reading the super block's block: %w", err)
+	}
+	// Linux's crc32c from the seed, without Go's inversions, and the seed
+	// that of the magic number and a zero checksum.
+	const seed = 0x5045b54a
+	if got := ^crc32.Update(^uint32(seed), crc32.MakeTable(crc32.Castagnoli), data); got != sum {
+		return fmt.Errorf("super block checksum 0x%08x, not 0x%08x: %w", got, sum, ErrInvalidSuperblock)
+	}
+	return nil
+}
+
+// readCompression reads which compression algorithms the image uses.
+// Their configurations, which follow the super block, are of no use to
+// decompression.
+func (f *FS) readCompression(sb []byte) error {
+	le := binary.LittleEndian
+	u1 := le.Uint16(sb[84:])
+	switch {
+	case f.incompat&featureIncompatComprConfigs != 0:
+		f.algs = u1
+		if unknown := f.algs &^ allCompressAlgs; unknown != 0 {
+			return fmt.Errorf("unsupported compression algorithms 0x%x: %w", unknown, ErrNotImplemented)
+		}
+	case u1 != 0 || f.incompat&featureIncompatZeroPadding != 0:
+		// The LZ4 sliding window size, of an image before configurations.
+		f.algs = 1 << compressLZ4
+	}
+	return nil
+}
+
+// readDevices reads the device table, giving its devices the readers.
+func (f *FS) readDevices(sb []byte, readers []io.ReaderAt) error {
+	le := binary.LittleEndian
+	var n int
+	if f.incompat&featureIncompatDeviceTable != 0 {
+		n = int(le.Uint16(sb[86:]))
+	}
+	if len(readers) != 0 && len(readers) != n {
+		return fmt.Errorf("%d extra devices given for %d in the image: %w", len(readers), n, ErrInvalid)
+	}
+	if n == 0 {
+		return nil
+	}
+	mask := uint32(1)
+	for mask < uint32(n)+1 {
+		mask <<= 1
+	}
+	f.deviceIDMask = uint16(mask - 1)
+	pos := int64(le.Uint16(sb[88:])) * deviceSlotSize
+	f.devices = make([]device, n)
+	slot := make([]byte, deviceSlotSize)
+	for i := range f.devices {
+		if err := readFull(f.r, slot, pos); err != nil {
+			return fmt.Errorf("reading device slot %d: %w", i, err)
+		}
+		d := &f.devices[i]
+		d.blocks = uint64(le.Uint32(slot[64:]))
+		d.uniaddr = uint64(le.Uint32(slot[68:]))
+		if f.incompat&featureIncompat48Bit != 0 {
+			d.blocks |= uint64(le.Uint16(slot[72:])) << 32
+			d.uniaddr |= uint64(le.Uint16(slot[74:])) << 32
+		}
+		if len(readers) != 0 {
+			d.r = readers[i]
+		}
+		pos += deviceSlotSize
+	}
+	return nil
+}
+
+// mapDevice returns the reader and the position in it of pa on the
+// device of id, or with id 0 on the image, or a device mapped there.
+func (f *FS) mapDevice(id uint16, pa uint64) (io.ReaderAt, uint64, error) {
+	if id != 0 {
+		if int(id) > len(f.devices) {
+			return nil, 0, errCorrupt("device %d of %d", id, len(f.devices))
+		}
+		d := f.devices[id-1]
+		if d.r == nil {
+			return nil, 0, fmt.Errorf("device %d: %w", id, ErrNoDevice)
+		}
+		return d.r, pa, nil
+	}
+	for i, d := range f.devices {
+		if d.uniaddr == 0 {
+			continue
+		}
+		start, length := d.uniaddr<<f.blkBits, d.blocks<<f.blkBits
+		if pa >= start && pa-start < length {
+			if d.r == nil {
+				return nil, 0, fmt.Errorf("device %d: %w", i+1, ErrNoDevice)
+			}
+			return d.r, pa - start, nil
+		}
+	}
+	return f.r, pa, nil
+}
+
+// blockSize returns the size of a block.
+func (f *FS) blockSize() uint64 {
+	return 1 << f.blkBits
+}
+
+// meta returns what metadata at positions of inMetabox is read from: the
+// metabox inode's data, or else the image.
+func (f *FS) meta(inMetabox bool) (io.ReaderAt, error) {
+	if !inMetabox {
+		return f.r, nil
+	}
+	if f.incompat&featureIncompatMetabox == 0 {
+		return nil, errCorrupt("a metabox nid without a metabox")
+	}
+	return &f.metabox, nil
+}
+
+// readFull reads len(b) bytes at off from r, as data the image must
+// hold, of which a short read is invalid.
+func readFull(r io.ReaderAt, b []byte, off int64) error {
+	if off < 0 {
+		return errCorrupt("negative position %d", off)
+	}
+	n, err := r.ReadAt(b, off)
+	if n == len(b) {
+		return nil
+	}
+	if err == nil || err == io.EOF {
+		return errCorrupt("%d bytes at %d beyond the end", len(b), off)
+	}
+	return err
+}
