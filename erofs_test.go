@@ -19,7 +19,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -162,7 +161,8 @@ func writeTar(t testing.TB, ents []testEntry, path string) {
 
 // writeDir writes the entries to dir, as far as an unprivileged user can,
 // and returns them as written: without devices, owned by the user, not
-// setuid, and with only xattrs in the user namespace.
+// setuid, and with only xattrs in the user namespace. On a system where it
+// can't make FIFOs or xattrs, it leaves those out too.
 func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 	t.Helper()
 	var written []testEntry
@@ -181,8 +181,11 @@ func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 		case tar.TypeLink:
 			err = os.Link(filepath.Join(dir, e.link), p)
 		case tar.TypeFifo:
-			err = syscall.Mkfifo(p, 0o600)
+			err = mkfifo(p)
 		default:
+			continue
+		}
+		if errors.Is(err, errors.ErrUnsupported) {
 			continue
 		}
 		if err != nil {
@@ -194,7 +197,11 @@ func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 		attrs := map[string]string{}
 		for k, v := range e.xattrs {
 			if strings.HasPrefix(k, "user.") {
-				if err := syscall.Setxattr(p, k, []byte(v), 0); err != nil {
+				err := setxattr(p, k, []byte(v))
+				if errors.Is(err, errors.ErrUnsupported) {
+					break
+				}
+				if err != nil {
 					t.Skipf("setting xattrs: %v", err)
 				}
 				attrs[k] = v
@@ -301,12 +308,8 @@ func hintsCrash(t testing.TB) bool {
 	cmd := exec.Command(mkfsCommand(t), "--quiet", "-zdeflate", "--compress-hints="+hints,
 		filepath.Join(dir, "image.erofs"), filepath.Join(dir, "tree"))
 	var exit *exec.ExitError
-	if err := cmd.Run(); errors.As(err, &exit) {
-		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return true
-		}
-	}
-	return false
+	// ExitCode is -1 for a process killed by a signal.
+	return errors.As(cmd.Run(), &exit) && exit.ExitCode() == -1
 }
 
 // mkfsVersion returns the version of mkfs.erofs, such as [1 9 4].
