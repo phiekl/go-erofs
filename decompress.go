@@ -14,8 +14,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/klauspost/compress/zstd"
-	"github.com/ulikunitz/xz/lzma"
+	"pxy.se/go/compress/lzma"
+	"pxy.se/go/compress/zstd"
 )
 
 // Decompression, ported from erofs-utils's lib/decompress.c.
@@ -118,7 +118,7 @@ func decodeZstd(in, out []byte) error {
 	d, _ := zstdDecoders.Get().(*zstd.Decoder)
 	if d == nil {
 		var err error
-		d, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(pclusterMaxDSize))
+		d, err = zstd.NewReader(nil, zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(pclusterMaxDSize))
 		if err != nil {
 			return err
 		}
