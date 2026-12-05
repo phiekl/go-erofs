@@ -12,7 +12,7 @@ import (
 	"math"
 )
 
-// Mode bits of inodes, as Linux's.
+// Inode mode bits, as in Linux.
 const (
 	modeTypeMask = 0o170000
 	modeSocket   = 0o140000
@@ -29,12 +29,13 @@ const (
 type inode struct {
 	fsys *FS
 	nid  uint64
-	// meta is what the inode, its xattrs, inline data and indexes are
-	// read from, at loc and after it.
+	// meta is the reader for the inode, its xattrs, inline data and
+	// indexes, which start at loc.
 	meta   io.ReaderAt
 	loc    uint64
 	layout uint8
-	// isize is the size of the inode itself, and xsize of its xattrs.
+	// isize is the size of the inode itself, and xsize is the size of its
+	// xattrs.
 	isize, xsize uint64
 	mode         uint16
 	nlink        uint32
@@ -42,18 +43,18 @@ type inode struct {
 	size         uint64
 	mtime        int64
 	mtimeNsec    uint32
-	// blkaddr is the first block of a flat inode, or nullAddr.
+	// blkaddr is the first block of a flat inode's data, or nullAddr.
 	blkaddr    uint64
 	rdev       uint32
 	chunkFmt   uint16
 	chunkBits  uint
 	dotOmitted bool
 
-	// z is the compression index's header, once read.
+	// z is the compression index header, once it has been read.
 	z *zinfo
 }
 
-// inode reads the inode of nid.
+// inode reads the inode with the given nid.
 func (f *FS) inode(nid uint64) (*inode, error) {
 	inMetabox := nid>>nidMetaboxBit != 0
 	meta, err := f.meta(inMetabox)
@@ -65,7 +66,7 @@ func (f *FS) inode(nid uint64) (*inode, error) {
 		base = f.metaBlkAddr << f.blkBits
 	}
 	slot := nid & nidMask
-	// Of any image of 48-bit blocks.
+	// No image reaches this far, even with 48-bit block addresses.
 	if slot >= 1<<(48+maxBlockBits-islotBits) {
 		return nil, errCorrupt("nid %d beyond any image", nid)
 	}
@@ -79,7 +80,7 @@ func (f *FS) inode(nid uint64) (*inode, error) {
 	return vi, nil
 }
 
-// read reads the inode at its location.
+// read reads the inode from its location.
 func (vi *inode) read() error {
 	f := vi.fsys
 	buf := make([]byte, extendedInodeSize)
@@ -166,8 +167,8 @@ func (vi *inode) read() error {
 	return nil
 }
 
-// dataStart returns where the inode's inline data, or indexes, start,
-// after its xattrs.
+// dataStart returns where the inode's inline data or indexes start, after
+// its xattrs.
 func (vi *inode) dataStart() uint64 {
 	return vi.loc + vi.isize + vi.xsize
 }

@@ -17,34 +17,36 @@ import (
 	"time"
 )
 
-// Stat is an inode, as the Sys of the fs.FileInfo of an entry gives it.
+// Stat describes an inode. It is what Sys returns for an entry's
+// fs.FileInfo.
 type Stat struct {
-	// Mode is the inode's mode, as of fs.FileMode, with its type.
+	// Mode is the inode's mode as an fs.FileMode, including its type.
 	Mode fs.FileMode
-	// UnixMode is the mode as the image records it, of Linux's bits.
+	// UnixMode is the mode as recorded in the image, with Linux's bits.
 	UnixMode uint16
 	Size     int64
-	// InodeLayout is how the data is stored: 0 and 2 uncompressed, 1 and 3
-	// compressed, and 4 in chunks.
+	// InodeLayout is how the data is stored: 0 and 2 mean uncompressed, 1
+	// and 3 compressed, and 4 in chunks.
 	InodeLayout uint8
 	// Rdev is the device number of a device, encoded as Linux's dev_t.
 	Rdev uint64
-	// Ino is the nid of the inode, which hard links share.
+	// Ino is the inode's nid, which hard links share.
 	Ino      uint64
 	UID, GID uint32
 	Mtime    int64
 	MtimeNs  uint32
 	Nlink    uint32
-	// Xattrs are the extended attributes, by name, or nil of none.
+	// Xattrs maps extended attribute names to values. It is nil if there
+	// are none.
 	Xattrs map[string]string
 }
 
-// maxSymlinks is how many symlinks a path is followed through, as
-// Linux's 40.
+// maxSymlinks is how many symlinks a path may go through, 40 as in
+// Linux.
 const maxSymlinks = 40
 
-// maxSymlinkSize is the longest symlink target read, as Linux's
-// PATH_MAX.
+// maxSymlinkSize is the longest symlink target that is read, PATH_MAX as
+// in Linux.
 const maxSymlinkSize = 4096
 
 // root returns the root directory's inode.
@@ -52,9 +54,10 @@ func (f *FS) root() (*inode, error) {
 	return f.inode(f.rootNid)
 }
 
-// resolve returns the inode at name, a path valid for fs.FS, and its
-// base name, following symlinks on the way, and at the end with follow.
-// A symlink's absolute target is from the root of the image.
+// resolve returns the inode at name, which must be a valid fs.FS path,
+// and its base name. It follows symlinks along the way, and a final one
+// too if follow is set. An absolute symlink target is relative to the
+// image's root.
 func (f *FS) resolve(op, name string, follow bool) (*inode, string, error) {
 	if !fs.ValidPath(name) {
 		return nil, "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
@@ -69,7 +72,7 @@ func (f *FS) resolve(op, name string, follow bool) (*inode, string, error) {
 	if name == "." {
 		return vi, ".", nil
 	}
-	// rest are the components left, and dir the path of vi.
+	// rest holds the remaining components, and dir is the path of vi.
 	rest := strings.Split(name, "/")
 	var dir []string
 	links := 0
@@ -127,8 +130,8 @@ func (f *FS) resolve(op, name string, follow bool) (*inode, string, error) {
 	return vi, base, nil
 }
 
-// walk returns the directory at the path dir, of components each a
-// directory, as resolve found them.
+// walk returns the directory at path dir, whose components resolve has
+// already found to be directories.
 func (f *FS) walk(dir []string) (*inode, error) {
 	vi, err := f.root()
 	for _, part := range dir {
@@ -163,9 +166,9 @@ func (vi *inode) checkSymlinkSize() error {
 	return nil
 }
 
-// Open opens the file at name, following symlinks. A directory's
-// fs.File is an fs.ReadDirFile, and a file's an io.ReaderAt and
-// io.Seeker too.
+// Open opens the file at name, following symlinks. A directory's fs.File
+// is also an fs.ReadDirFile, and any other file's is also an io.ReaderAt
+// and an io.Seeker.
 func (f *FS) Open(name string) (fs.File, error) {
 	vi, base, err := f.resolve("open", name, true)
 	if err != nil {
@@ -183,7 +186,7 @@ func (f *FS) Stat(name string) (fs.FileInfo, error) {
 	return stat(vi, base, "stat", name)
 }
 
-// Lstat returns the fs.FileInfo of the file at name, not following a
+// Lstat returns the fs.FileInfo of the file at name without following a
 // symlink there.
 func (f *FS) Lstat(name string) (fs.FileInfo, error) {
 	vi, base, err := f.resolve("lstat", name, false)
@@ -234,7 +237,8 @@ func (f *FS) ReadFile(name string) ([]byte, error) {
 	if vi.mode&modeTypeMask == modeDir {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: ErrIsDirectory}
 	}
-	// Read as io.ReadAll does, as of a size the data may not have.
+	// Read the way io.ReadAll does instead of allocating the size up
+	// front, since a corrupt image's data may be shorter than its size.
 	b, err := io.ReadAll(io.NewSectionReader(&dataReader{vi: vi}, 0, int64(vi.size)))
 	if err != nil {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: err}
@@ -256,7 +260,7 @@ func dirEntries(vi *inode) ([]fs.DirEntry, error) {
 	return out, nil
 }
 
-// stat returns the fs.FileInfo of vi, named base, with its xattrs.
+// stat returns the fs.FileInfo of vi, named base, including its xattrs.
 func stat(vi *inode, base, op, name string) (fs.FileInfo, error) {
 	info, err := newFileInfo(vi, base)
 	if err != nil {
@@ -299,7 +303,7 @@ func (fi *fileInfo) IsDir() bool        { return fi.st.Mode.IsDir() }
 func (fi *fileInfo) Sys() any           { return fi.st }
 func (fi *fileInfo) ModTime() time.Time { return time.Unix(fi.st.Mtime, int64(fi.st.MtimeNs)) }
 
-// goMode returns the fs.FileMode of a mode of Linux's bits.
+// goMode converts a mode with Linux's bits to an fs.FileMode.
 func goMode(mode uint16) fs.FileMode {
 	m := fs.FileMode(mode & 0o777)
 	switch mode & modeTypeMask {
@@ -368,7 +372,8 @@ type file struct {
 	name string
 	r    dataReader
 	off  int64
-	// ents are a directory's entries left for ReadDir, once read.
+	// ents holds a directory's entries not yet returned by ReadDir, once
+	// they have been read.
 	ents []fs.DirEntry
 	read bool
 }
@@ -377,7 +382,7 @@ func newFile(vi *inode, name string) *file {
 	return &file{vi: vi, name: name, r: dataReader{vi: vi}}
 }
 
-// errClosed is of a file used once closed.
+// errClosed is returned when a file is used after it has been closed.
 var errClosed = errors.New("file already closed")
 
 func (f *file) Stat() (fs.FileInfo, error) {
@@ -426,7 +431,7 @@ func (f *file) Seek(offset int64, whence int) (int64, error) {
 }
 
 // ReadDir returns the next n entries of a directory, sorted by name, as
-// fs.ReadDirFile does.
+// fs.ReadDirFile specifies.
 func (f *file) ReadDir(n int) ([]fs.DirEntry, error) {
 	if f.vi == nil {
 		return nil, errClosed

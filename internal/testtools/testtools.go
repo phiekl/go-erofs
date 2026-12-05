@@ -13,8 +13,8 @@ import (
 	"testing"
 )
 
-// RequireEnv is the environment variable that, set to anything but empty,
-// makes missing tools fail the tests instead of skipping them.
+// RequireEnv is the environment variable that, when set to a non-empty
+// value, makes missing tools fail the tests instead of skipping them.
 const RequireEnv = "EROFS_REQUIRE_TOOLS"
 
 func required() bool { return os.Getenv(RequireEnv) != "" }
@@ -39,7 +39,7 @@ func Need(t testing.TB, commands ...string) {
 	}
 }
 
-// NeedFile skips the test unless the files exist (as of tools that aren't
+// NeedFile skips the test unless the files exist (for tools that aren't
 // commands), or fails it if tools are required.
 func NeedFile(t testing.TB, files ...string) {
 	t.Helper()
@@ -50,8 +50,9 @@ func NeedFile(t testing.TB, files ...string) {
 	}
 }
 
-// Have returns whether the command is installed, for checks that are left
-// out without it, but fails the test if tools are required.
+// Have reports whether the command is installed, for checks that can be
+// left out without it. If the command is missing and tools are required,
+// it fails the test.
 func Have(t testing.TB, command string) bool {
 	t.Helper()
 	if _, err := exec.LookPath(command); err != nil {

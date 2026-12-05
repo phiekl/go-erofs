@@ -13,22 +13,23 @@ import (
 	"sync"
 )
 
-// Flags of a mapping.
+// Mapping flags.
 const (
 	mapMapped = 1 << iota
-	// mapMeta is of data in the inode's metadata, as inline data.
+	// mapMeta marks data stored in the inode's metadata, such as inline
+	// data.
 	mapMeta
 	mapEncoded
-	// mapFullMapped is of a mapping to the end of its extent.
+	// mapFullMapped marks a mapping that runs to the end of its extent.
 	mapFullMapped
-	// mapFragment is of data in the packed inode.
+	// mapFragment marks data stored in the packed inode.
 	mapFragment
 	mapPartialRef
 )
 
-// mapping is where the data at la of a file is (see erofs-utils's
-// erofs_map_blocks): llen bytes of it in plen bytes at pa, compressed with
-// alg if mapEncoded is set, of the device of id device.
+// mapping describes where the data at offset la of a file is stored (see
+// erofs-utils's erofs_map_blocks): llen bytes of it are in plen bytes at pa
+// on device device, compressed with alg if mapEncoded is set.
 type mapping struct {
 	la, llen uint64
 	pa, plen uint64
@@ -112,7 +113,7 @@ func (vi *inode) mapFlat(la uint64) (mapping, error) {
 // keeps the last extent it decompressed.
 type dataReader struct {
 	vi *inode
-	// extent is the data from la of the extent last decompressed.
+	// extent holds the last decompressed extent, which starts at la.
 	la     uint64
 	extent []byte
 	valid  bool
@@ -146,8 +147,8 @@ func (d *dataReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// readSome reads the data at pos into p, at least one byte, as far as its
-// mapping goes.
+// readSome reads data at pos into p, as far as its mapping goes. It reads
+// at least one byte.
 func (d *dataReader) readSome(p []byte, pos uint64) (int, error) {
 	vi := d.vi
 	if d.valid && pos >= d.la && pos-d.la < uint64(len(d.extent)) {
@@ -199,7 +200,7 @@ func (d *dataReader) readSome(p []byte, pos uint64) (int, error) {
 	return copy(p, d.extent[pos-d.la:]), nil
 }
 
-// decompress decompresses the extent of m, to keep it.
+// decompress decompresses the extent of m and keeps it.
 func (d *dataReader) decompress(m mapping) error {
 	vi := d.vi
 	d.valid = false
@@ -227,7 +228,8 @@ func (d *dataReader) decompress(m mapping) error {
 		alg:     m.alg,
 		partial: m.flags&mapFullMapped == 0 || m.flags&mapPartialRef != 0,
 		blkBits: vi.fsys.blkBits,
-		// As of LZ4 data the zero padding feature is, as of others.
+		// The zero padding feature only affects LZ4 data. Data of the
+		// other algorithms always ends its pcluster.
 		zeroPadding: vi.fsys.incompat&featureIncompatZeroPadding != 0,
 	}
 	if m.alg == compressInterlaced {
@@ -240,13 +242,13 @@ func (d *dataReader) decompress(m mapping) error {
 	return nil
 }
 
-// sharedData reads the data of the packed or metabox inode, loading it
-// on first use, for any goroutine.
+// sharedData reads the packed or metabox inode's data. It loads the inode
+// the first time it is used, and is safe for concurrent use.
 type sharedData struct {
 	fsys *FS
 	nid  uint64
 	what string
-	// zeroNid is set if nid 0 is an inode, and not none.
+	// zeroNid is set if nid 0 is a real inode rather than meaning none.
 	zeroNid bool
 
 	once sync.Once

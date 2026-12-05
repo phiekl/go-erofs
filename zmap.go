@@ -12,32 +12,32 @@ import (
 	"fmt"
 )
 
-// The mapping of compressed files, ported from erofs-utils's lib/zmap.c.
+// Mapping of compressed files, ported from erofs-utils's lib/zmap.c.
 
-// zinfo is what the map header of a compressed inode says, and what is
-// found from it (see z_erofs_fill_inode_lazy).
+// zinfo holds what a compressed inode's map header says, and what is
+// derived from it (see z_erofs_fill_inode_lazy).
 type zinfo struct {
 	advise       uint16
 	algs         [2]uint8
 	lclusterBits uint
 	// idataSize is the size of the inline pcluster, if any.
 	idataSize uint64
-	// fragmentOff is where the fragment is in the packed inode, or of
-	// the inline pcluster where it is in the metadata.
+	// fragmentOff is the fragment's offset in the packed inode or, for an
+	// inline pcluster, its position in the metadata.
 	fragmentOff uint64
-	// tailHeadLcn is the lcluster of the head of the tail extent.
+	// tailHeadLcn is the head lcluster of the tail extent.
 	tailHeadLcn uint64
 	extents     uint64
 }
 
-// recorder is what is read of lclusters, as one is mapped (see
-// z_erofs_maprecorder).
+// recorder holds what has been read of the lclusters while one is mapped
+// (see z_erofs_maprecorder).
 type recorder struct {
 	vi        *inode
 	m         *mapping
 	lcn       uint64
 	typ, head uint8
-	// clusterofs is where the head lcluster's extent starts in it.
+	// clusterofs is where the head lcluster's extent starts within it.
 	clusterofs uint64
 	delta      [2]uint64
 	pblk       uint64
@@ -95,15 +95,15 @@ func (r *recorder) loadFull(lcn uint64) error {
 	return nil
 }
 
-// compactBits decodes the lobits low bits and the type after them at the
+// compactBits decodes lobits low bits, and the 2-bit type above them, at
 // bit pos of in.
 func compactBits(lobits uint, in []byte, pos uint) (uint64, uint8) {
 	v := binary.LittleEndian.Uint32(in[pos/8:]) >> (pos & 7)
 	return uint64(v & (1<<lobits - 1)), uint8(v>>lobits) & 3
 }
 
-// compactLookahead returns the distance from the lcluster i of a pack to
-// the next head lcluster, as far as the pack tells it.
+// compactLookahead returns the distance from lcluster i of a pack to the
+// next head lcluster, as far as the pack can tell.
 func compactLookahead(lobits, encodebits, vcnt uint, in []byte, i uint) uint64 {
 	var lo, d1 uint64
 	for ; i < vcnt; i++ {
@@ -114,7 +114,7 @@ func compactLookahead(lobits, encodebits, vcnt uint, in []byte, i uint) uint64 {
 		}
 		d1++
 	}
-	// The last lcluster of the pack, a nonhead one, gives delta[1].
+	// The pack's last lcluster, a nonhead one, holds delta[1].
 	if lo&liD0CblkCnt == 0 {
 		d1 += lo - 1
 	}
@@ -131,7 +131,8 @@ func (r *recorder) loadCompact(lcn uint64, lookahead bool) error {
 		return errCorrupt("lcluster %d of %d", lcn, totalidx)
 	}
 	r.lcn = lcn
-	// Compacted 4B indexes up to the 32-byte alignment of the 2B ones.
+	// Compacted 4B indexes come first, up to the 32-byte alignment of the
+	// 2B ones.
 	initial4B := ((32 - ebase%32) / 4) & 7
 	var compacted2B uint64
 	if vi.z.advise&adviseCompacted2B != 0 && initial4B < totalidx {
@@ -191,8 +192,8 @@ func (r *recorder) loadCompact(lcn uint64, lookahead bool) error {
 			r.delta[0] = lo
 			return nil
 		}
-		// The last lcluster of a pack gives delta[1], and the one before
-		// it delta[0].
+		// The last lcluster of a pack holds delta[1], so delta[0] comes
+		// from the one before it.
 		lo, typ = compactBits(lobits, in, encodebits*uint(i-1))
 		switch {
 		case typ != lclusterNonhead:
@@ -205,7 +206,7 @@ func (r *recorder) loadCompact(lcn uint64, lookahead bool) error {
 	}
 	r.clusterofs = lo
 	r.delta[0] = 0
-	// The block of a head lcluster counts from the pack's first.
+	// Count the head lcluster's block from the pack's first block.
 	var nblk uint64
 	if !big {
 		nblk = 1
@@ -229,7 +230,7 @@ func (r *recorder) loadCompact(lcn uint64, lookahead bool) error {
 					nblk += lo &^ liD0CblkCnt
 					continue
 				}
-				// A big pcluster has no plain delta[0] of 1.
+				// In a big pcluster, a plain delta[0] must be at least 2.
 				if lo <= 1 {
 					return errCorrupt("delta[0] of %d in a big pcluster", lo)
 				}
@@ -260,8 +261,9 @@ func (r *recorder) load(lcn uint64, lookahead bool) error {
 	return nil
 }
 
-// lookback finds the head lcluster of the extent, distance before the
-// one loaded.
+// lookback finds the head lcluster of the extent. It starts distance
+// lclusters before the one loaded, and follows each nonhead lcluster's
+// delta[0] back from there until it reaches a head.
 func (r *recorder) lookback(distance uint64) error {
 	bits := r.vi.z.lclusterBits
 	for distance != 0 && r.lcn >= distance {
@@ -280,7 +282,7 @@ func (r *recorder) lookback(distance uint64) error {
 	return errCorrupt("lookback distance %d at lcluster %d", distance, r.lcn)
 }
 
-// compressedLen finds the size of the head's pcluster.
+// compressedLen finds the size of the head lcluster's pcluster.
 func (r *recorder) compressedLen() error {
 	vi := r.vi
 	z := vi.z
@@ -300,7 +302,7 @@ func (r *recorder) compressedLen() error {
 		}
 		switch {
 		case r.typ != lclusterNonhead:
-			// A pcluster of one block, as the next lcluster is a head.
+			// The next lcluster is a head, so the pcluster is one block.
 			if r.cblks < 0 {
 				r.cblks = 1
 			}
@@ -315,7 +317,7 @@ func (r *recorder) compressedLen() error {
 	return nil
 }
 
-// decompressedLen finds the length of the extent, to the next head.
+// decompressedLen finds the length of the extent, up to the next head.
 func (r *recorder) decompressedLen() error {
 	vi := r.vi
 	m := r.m
@@ -330,7 +332,7 @@ func (r *recorder) decompressedLen() error {
 			return err
 		}
 		if r.typ == lclusterNonhead {
-			// As written by mkfs before 1.0.
+			// mkfs.erofs before 1.0 wrote a delta[1] of 0.
 			if r.delta[1] == 0 {
 				r.delta[1] = 1
 			}
@@ -346,9 +348,9 @@ func (r *recorder) decompressedLen() error {
 	return nil
 }
 
-// mapFO maps m.la, or with findTail the end, of an inode of lcluster
-// indexes (see z_erofs_map_blocks_fo). With full, the mapping is to the
-// end of its extent.
+// mapFO maps m.la, or the end if findTail is set, in an inode with
+// lcluster indexes (see z_erofs_map_blocks_fo). If full is set, the
+// mapping runs to the end of its extent.
 func (vi *inode) mapFO(m *mapping, findTail, full bool) error {
 	z := vi.z
 	fragment := z.advise&adviseFragmentPcl != 0
@@ -399,7 +401,7 @@ func (vi *inode) mapFO(m *mapping, findTail, full bool) error {
 	m.llen = end - m.la
 	if findTail {
 		z.tailHeadLcn = r.lcn
-		// Of full indexes, the offset of the fragment has 64 bits.
+		// With full indexes, the fragment's offset has 64 bits.
 		if fragment && vi.layout == layoutCompressed {
 			z.fragmentOff |= r.pblk << 32
 		}
@@ -445,7 +447,7 @@ func (vi *inode) mapFO(m *mapping, findTail, full bool) error {
 	return nil
 }
 
-// mapExtents maps m.la of an inode of extent records (see
+// mapExtents maps m.la in an inode with extent records (see
 // z_erofs_map_blocks_ext).
 func (vi *inode) mapExtents(m *mapping) error {
 	z := vi.z
@@ -567,8 +569,8 @@ func (vi *inode) zinit() error {
 	}
 	le := binary.LittleEndian
 	z := &zinfo{}
-	// A header of its top bit set is of a file wholly in the packed
-	// inode, its other bits where.
+	// If the header's top bit is set, the whole file is in the packed
+	// inode, and the other bits give its offset there.
 	if h[7]>>fragmentInodeBit != 0 {
 		z.advise = adviseFragmentPcl
 		z.fragmentOff = le.Uint64(h[:]) &^ (1 << 63)
@@ -610,8 +612,8 @@ func (vi *inode) zinit() error {
 	return nil
 }
 
-// mapCompressed maps la of a compressed inode (see
-// z_erofs_map_blocks_iter), to the end of its extent if full is set.
+// mapCompressed maps la in a compressed inode (see
+// z_erofs_map_blocks_iter), up to the end of its extent if full is set.
 func (vi *inode) mapCompressed(la uint64, full bool) (mapping, error) {
 	m := mapping{la: la}
 	if la >= vi.size {
@@ -632,8 +634,8 @@ func (vi *inode) mapCompressed(la uint64, full bool) (mapping, error) {
 	return m, vi.checkMapping(&m)
 }
 
-// checkMapping checks what the image can't hold, or binate can't
-// decompress, of a mapping of compressed data (see
+// checkMapping rejects a mapping of compressed data that the image can't
+// hold or that this package can't decompress (see
 // z_erofs_map_sanity_check).
 func (vi *inode) checkMapping(m *mapping) error {
 	if m.flags&(mapMapped|mapEncoded) != mapMapped|mapEncoded {

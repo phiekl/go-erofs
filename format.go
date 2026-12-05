@@ -13,14 +13,15 @@ const (
 	superMagic    = 0xe0f5e1e2
 	superBaseSize = 128
 	superSlotSize = 16
-	// superMaxSize is the size of the superblock with every field known,
-	// at most sb_extslots of 1.
+	// superMaxSize is the size of a superblock with every known field: the
+	// base size plus one extension slot (sb_extslots of 1).
 	superMaxSize = 144
 
 	minBlockBits = 9
 	maxBlockBits = 16
 
-	// islotBits is the size of an inode slot, which nids count.
+	// islotBits is the size of an inode slot as a power of two. Nids count
+	// inode slots.
 	islotBits = 5
 
 	compactInodeSize  = 32
@@ -35,7 +36,7 @@ const (
 	deviceSlotSize = 128
 
 	nullAddr = ^uint64(0)
-	// nidMetaboxBit marks a nid of an inode in the metabox inode.
+	// nidMetaboxBit marks the nid of an inode stored in the metabox inode.
 	nidMetaboxBit = 63
 	nidMask       = 1<<nidMetaboxBit - 1
 )
@@ -96,7 +97,7 @@ const (
 	compressDeflate = 2
 	compressZstd    = 3
 	compressMax     = 4
-	// The formats of uncompressed data in compressed files.
+	// Formats for uncompressed data within compressed files.
 	compressShifted    = compressMax
 	compressInterlaced = compressMax + 1
 

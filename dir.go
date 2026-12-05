@@ -14,14 +14,15 @@ import (
 	"io/fs"
 )
 
-// dirent is an entry of a directory.
+// dirent is a directory entry.
 type dirent struct {
 	name  string
 	nid   uint64
 	ftype uint8
 }
 
-// dirBlock reads the block of a directory at pos, of its blocks in order.
+// dirBlock reads the directory block at offset pos of the directory's
+// data.
 func dirBlock(d *dataReader, pos uint64, buf []byte) ([]byte, error) {
 	n := min(uint64(len(buf)), d.vi.size-pos)
 	b := buf[:n]
@@ -31,7 +32,7 @@ func dirBlock(d *dataReader, pos uint64, buf []byte) ([]byte, error) {
 	return b, nil
 }
 
-// blockEntries returns the number of entries of a directory block.
+// blockEntries returns the number of entries in a directory block.
 func blockEntries(b []byte) (int, error) {
 	if len(b) < direntSize {
 		return 0, errCorrupt("directory block of %d bytes", len(b))
@@ -43,7 +44,7 @@ func blockEntries(b []byte) (int, error) {
 	return nameoff / direntSize, nil
 }
 
-// blockEntry returns the entry i of the block b of n entries.
+// blockEntry returns entry i of block b, which holds n entries.
 func blockEntry(b []byte, i, n int) (dirent, error) {
 	le := binary.LittleEndian
 	e := b[i*direntSize:]
@@ -71,8 +72,8 @@ func blockEntry(b []byte, i, n int) (dirent, error) {
 	return dirent{name: string(name), nid: le.Uint64(e), ftype: e[10]}, nil
 }
 
-// readDir returns the entries of a directory but "." and "..", in the
-// order of the image, sorted by name.
+// readDir returns a directory's entries, other than "." and "..", in the
+// image's order, which is sorted by name.
 func readDir(vi *inode) ([]dirent, error) {
 	d := &dataReader{vi: vi}
 	buf := make([]byte, vi.fsys.blockSize())
@@ -99,14 +100,14 @@ func readDir(vi *inode) ([]dirent, error) {
 	return ents, nil
 }
 
-// lookup returns the entry named name of a directory, searching its
-// blocks, as its entries are sorted by name through them.
+// lookup returns the directory entry called name. It binary-searches the
+// directory's blocks, since entries are sorted by name across them.
 func lookup(vi *inode, name string) (dirent, error) {
 	d := &dataReader{vi: vi}
 	bs := vi.fsys.blockSize()
 	buf := make([]byte, bs)
 	target := []byte(name)
-	// The last block whose first name isn't after the name.
+	// Find the last block whose first name doesn't sort after name.
 	lo, hi := uint64(0), (vi.size+bs-1)/bs
 	var found []byte
 	for lo < hi {
@@ -156,8 +157,8 @@ func lookup(vi *inode, name string) (dirent, error) {
 	return dirent{}, fs.ErrNotExist
 }
 
-// fileMode returns the type bits of fs.FileMode of a directory entry's
-// file type.
+// fileMode returns the fs.FileMode type bits for a directory entry's file
+// type.
 func fileMode(ftype uint8) fs.FileMode {
 	switch ftype {
 	case ftDirectory:

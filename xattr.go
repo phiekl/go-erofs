@@ -52,7 +52,7 @@ func (vi *inode) xattrs() (map[string]string, error) {
 	return attrs, nil
 }
 
-// readXattr reads the xattr at pos of r into attrs.
+// readXattr reads the xattr at pos in r into attrs.
 func readXattr(f *FS, r io.ReaderAt, pos uint64, attrs map[string]string) error {
 	if pos >= 1<<62 {
 		return errCorrupt("xattr at %d", pos)
@@ -70,8 +70,8 @@ func readXattr(f *FS, r io.ReaderAt, pos uint64, attrs map[string]string) error 
 	return err
 }
 
-// parseXattr adds the xattr at the start of b to attrs, and returns its
-// size with the padding after it, to the end of b at most.
+// parseXattr adds the xattr at the start of b to attrs. It returns the
+// xattr's size including the padding after it, but no more than len(b).
 func parseXattr(f *FS, b []byte, attrs map[string]string) (int, error) {
 	if len(b) < xattrEntrySize {
 		return 0, errCorrupt("xattr entry of %d bytes", len(b))
@@ -94,7 +94,7 @@ func parseXattr(f *FS, b []byte, attrs map[string]string) (int, error) {
 			index, infix = prefixes[i].base, prefixes[i].infix
 		}
 	}
-	// Linux leaves out those of no known prefix.
+	// Linux leaves out xattrs whose prefix it doesn't know.
 	if int(index) < len(xattrPrefixes) && xattrPrefixes[index] != "" {
 		name := xattrPrefixes[index] + infix + string(b[xattrEntrySize:xattrEntrySize+nameLen])
 		attrs[name] = string(b[xattrEntrySize+nameLen : size])
@@ -102,14 +102,15 @@ func parseXattr(f *FS, b []byte, attrs map[string]string) (int, error) {
 	return min(int(align(uint64(size), 4)), len(b)), nil
 }
 
-// longPrefix is a long xattr name prefix, of a standard prefix and an
-// infix after it.
+// longPrefix is a long xattr name prefix: a standard prefix followed by
+// an infix.
 type longPrefix struct {
 	base  uint8
 	infix string
 }
 
-// longPrefixes returns the long xattr name prefixes, read once.
+// longPrefixes returns the long xattr name prefixes, reading them the
+// first time it is called.
 func (f *FS) longPrefixes() ([]longPrefix, error) {
 	f.prefixesOnce.Do(func() {
 		f.prefixes, f.prefixesErr = f.readLongPrefixes()
@@ -121,7 +122,8 @@ func (f *FS) readLongPrefixes() ([]longPrefix, error) {
 	if f.prefixCount == 0 {
 		return nil, nil
 	}
-	// In the metabox or packed inode, unless they are plain.
+	// Long prefixes are in the metabox or packed inode, unless they are
+	// stored plain.
 	var r io.ReaderAt = f.r
 	if f.compat&featureCompatPlainXattrPrefix == 0 {
 		switch {

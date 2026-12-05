@@ -20,19 +20,20 @@ import (
 
 // Decompression, ported from erofs-utils's lib/decompress.c.
 
-// request is a pcluster to decompress (see z_erofs_decompress_req): in
-// holds it, and out is filled with the start of its data. With partial,
-// the data may go on past out.
+// request is a pcluster to decompress (see z_erofs_decompress_req). in
+// holds the pcluster, and out is filled with the start of its data. If
+// partial is set, the data may continue past the end of out.
 type request struct {
 	in, out []byte
 	alg     uint8
 	partial bool
-	// interlacedOffset is where the data starts in its block, of
+	// interlacedOffset is where the data starts within its block, for
 	// compressInterlaced.
 	interlacedOffset uint64
 	blkBits          uint
-	// zeroPadding is set of an image whose LZ4 data ends its pcluster.
-	// Before, it started it, followed by anything.
+	// zeroPadding is set for an image whose LZ4 data ends its pcluster.
+	// In older images, the data starts the pcluster and may be followed by
+	// anything.
 	zeroPadding bool
 }
 
@@ -41,8 +42,9 @@ func decompress(req *request) error {
 	in, out := req.in, req.out
 	switch req.alg {
 	case compressInterlaced:
-		// The pcluster's last block holds the data to the end of the
-		// first block of the extent, and its start the rest.
+		// The data is rotated within the pcluster: its end holds the data
+		// up to the end of the extent's first block, and its start holds
+		// the rest.
 		if len(out) > len(in) {
 			return errCorrupt("%d bytes of uncompressed data in %d", len(out), len(in))
 		}
@@ -62,7 +64,7 @@ func decompress(req *request) error {
 		return nil
 	}
 
-	// Compressed data ends the pcluster, after zeros.
+	// The compressed data ends the pcluster, preceded by zeros.
 	margin := 0
 	for margin < len(in) && in[margin] == 0 {
 		margin++
@@ -84,7 +86,8 @@ func decompress(req *request) error {
 	return fmt.Errorf("compression algorithm %d: %w", req.alg, ErrNotImplemented)
 }
 
-// readAll fills out from r, of data compressed with alg.
+// readAll fills out with what r decompresses. alg names the algorithm in
+// errors.
 func readAll(r io.Reader, out []byte, alg string) error {
 	if _, err := io.ReadFull(r, out); err != nil {
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
@@ -95,9 +98,10 @@ func readAll(r io.Reader, out []byte, alg string) error {
 	return nil
 }
 
-// decodeMicroLZMA decodes MicroLZMA, raw LZMA whose first byte, always 0
-// of the range coder, is the inverted properties byte, as the .lzma
-// header it is given, with out's size, does.
+// decodeMicroLZMA decodes MicroLZMA. That is raw LZMA whose first byte,
+// always 0 in the range coder's output, is replaced with the inverted
+// properties byte. decodeMicroLZMA rebuilds a .lzma header from that byte
+// and out's size, and restores the 0.
 func decodeMicroLZMA(in, out []byte) error {
 	var header [13]byte
 	header[0] = ^in[0]
@@ -111,7 +115,8 @@ func decodeMicroLZMA(in, out []byte) error {
 	return readAll(r, out, "lzma")
 }
 
-// zstdDecoders are zstd decoders to reuse, as each takes memory.
+// zstdDecoders holds zstd decoders for reuse, as each one takes up
+// memory.
 var zstdDecoders sync.Pool
 
 func decodeZstd(in, out []byte) error {

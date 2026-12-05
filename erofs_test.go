@@ -27,8 +27,8 @@ import (
 	"pxy.se/go/erofs/internal/testtools"
 )
 
-// testEntry is an entry of a tree an image is built of, through a tar
-// archive.
+// testEntry is an entry in a tree that a test image is built from,
+// through a tar archive or a directory.
 type testEntry struct {
 	name   string
 	typ    byte
@@ -43,8 +43,9 @@ type testEntry struct {
 	xattrs map[string]string
 }
 
-// testTree returns the entries of a tree with files of every kind,
-// sizes and contents compressing well, badly and the same.
+// testTree returns the entries of a tree with files of every kind and of
+// various sizes, with contents that compress well, badly, or are
+// duplicated.
 func testTree() []testEntry {
 	rng := rand.New(rand.NewPCG(1, 2))
 	random := func(n int) []byte {
@@ -91,7 +92,7 @@ func testTree() []testEntry {
 		file("zeros", make([]byte, 256<<10)),
 		file("dup1", dup),
 		file("dup2", dup),
-		// Parts of dup, which dedupe takes from its pclusters.
+		// Parts of dup, which deduplication can take from dup's pclusters.
 		file("dup-head", dup[:60000]),
 		file("dup-tail", dup[3*4096+100:]),
 		file("sparse", append(make([]byte, 1<<20), "end\n"...)),
@@ -159,9 +160,9 @@ func writeTar(t testing.TB, ents []testEntry, path string) {
 	}
 }
 
-// writeDir writes the entries to dir, as far as a user can, and returns
-// them as written: devices left out, owned by the user, not setuid, and
-// with xattrs of the user namespace only.
+// writeDir writes the entries to dir, as far as an unprivileged user can,
+// and returns them as written: without devices, owned by the user, not
+// setuid, and with only xattrs in the user namespace.
 func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 	t.Helper()
 	var written []testEntry
@@ -188,7 +189,7 @@ func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 			t.Fatal(err)
 		}
 		e.uid, e.gid = os.Getuid(), os.Getgid()
-		// Which sandboxes refuse.
+		// Sandboxes refuse setuid.
 		e.mode &^= 0o4000
 		attrs := map[string]string{}
 		for k, v := range e.xattrs {
@@ -210,7 +211,8 @@ func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 		}
 		written = append(written, e)
 	}
-	// After their entries, which change their mtimes.
+	// Set directories' modes and mtimes after writing their entries, which
+	// change their mtimes.
 	for i := len(dirs) - 1; i >= 0; i-- {
 		e := dirs[i]
 		p := filepath.Join(dir, e.name)
@@ -224,8 +226,8 @@ func writeDir(t testing.TB, ents []testEntry, dir string) []testEntry {
 	return written
 }
 
-// writeSparse writes data to a new file at path, leaving holes for its
-// blocks of zeros.
+// writeSparse writes data to a new file at path, leaving holes where data
+// has blocks of zeros.
 func writeSparse(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -247,8 +249,8 @@ func writeSparse(path string, data []byte) error {
 	return err
 }
 
-// unixBits returns the setuid, setgid and sticky bits of mode as of
-// fs.FileMode.
+// unixBits returns the setuid, setgid and sticky bits of mode as
+// fs.FileMode bits.
 func unixBits(mode int64) fs.FileMode {
 	var m fs.FileMode
 	if mode&0o4000 != 0 {
@@ -263,8 +265,8 @@ func unixBits(mode int64) fs.FileMode {
 	return m
 }
 
-// mkfsEnv is the environment variable that gives the mkfs.erofs to test
-// with, if not the one in PATH.
+// mkfsEnv is the environment variable that names the mkfs.erofs to test
+// with, instead of the one in PATH.
 const mkfsEnv = "EROFS_MKFS"
 
 // mkfsName returns the mkfs.erofs that mkfsEnv names, or the one in PATH.
@@ -275,8 +277,8 @@ func mkfsName() string {
 	return "mkfs.erofs"
 }
 
-// mkfsCommand returns the mkfs.erofs to build images with, skipping the
-// test without one.
+// mkfsCommand returns the mkfs.erofs to build images with. It skips the
+// test if there is none.
 func mkfsCommand(t testing.TB) string {
 	t.Helper()
 	cmd := mkfsName()
@@ -307,7 +309,7 @@ func hintsCrash(t testing.TB) bool {
 	return false
 }
 
-// mkfsVersion returns the version of mkfs.erofs, as [1 9 4].
+// mkfsVersion returns the version of mkfs.erofs, such as [1 9 4].
 func mkfsVersion(t testing.TB) []int {
 	t.Helper()
 	out, err := exec.Command(mkfsCommand(t), "--version").CombinedOutput()
@@ -326,8 +328,8 @@ func mkfsVersion(t testing.TB) []int {
 	return v
 }
 
-// mkfs builds an image of the entries with mkfs.erofs and the arguments,
-// from a tar archive, or with fromDir from a directory, and returns its
+// mkfs builds an image of the entries with mkfs.erofs and args, from a tar
+// archive, or from a directory if fromDir is set. It returns the image's
 // path and the entries as written.
 func mkfs(t testing.TB, ents []testEntry, fromDir bool, args ...string) (string, []testEntry) {
 	t.Helper()
@@ -354,7 +356,8 @@ func mkfs(t testing.TB, ents []testEntry, fromDir bool, args ...string) (string,
 	return img, ents
 }
 
-// openImage opens the image at path, closed with the test.
+// openImage opens the image at path. The image is closed when the test
+// ends.
 func openImage(t testing.TB, path string, opts ...OpenOpt) *FS {
 	t.Helper()
 	f, err := os.Open(path)
@@ -369,13 +372,14 @@ func openImage(t testing.TB, path string, opts ...OpenOpt) *FS {
 	return fsys
 }
 
-// checkTree checks that fsys holds the entries, as tar extracts them.
-// With coarseMtimes, mtimes are checked to the second, and not before
-// 1970, as mkfs.erofs 1.9 records them with -E48bit.
+// checkTree checks that fsys holds the entries, as tar would extract
+// them. If coarseMtimes is set, mtimes are checked only to the second, and
+// not at all before 1970, which is how mkfs.erofs 1.9 records them with
+// -E48bit.
 func checkTree(t *testing.T, fsys *FS, ents []testEntry, coarseMtimes bool) {
 	t.Helper()
 	byName := map[string]testEntry{}
-	// inos are the nids by the files' contents.
+	// inos maps the files' contents to their nids.
 	inos := map[string]uint64{}
 	links := map[string]int{}
 	for _, e := range ents {
@@ -438,7 +442,7 @@ func checkTree(t *testing.T, fsys *FS, ents []testEntry, coarseMtimes bool) {
 		}
 		switch {
 		case want.typ == tar.TypeSymlink && want.uid == os.Getuid():
-			// Which writeDir doesn't set.
+			// writeDir doesn't set symlinks' mtimes.
 		case coarseMtimes && wantMtime.Unix() < 0:
 		case !mtime.Equal(wantMtime):
 			t.Errorf("%s: mtime %v, want %v", name, info.ModTime(), want.mtime)
@@ -495,7 +499,8 @@ func checkTree(t *testing.T, fsys *FS, ents []testEntry, coarseMtimes bool) {
 }
 
 // checkReadAt checks reads of the file at name at offsets throughout it,
-// backwards, as each extent is decompressed for a read from its middle.
+// going backwards, so that each extent is decompressed for a read from
+// its middle.
 func checkReadAt(t *testing.T, fsys *FS, name string, data []byte) {
 	t.Helper()
 	f, err := fsys.Open(name)
@@ -516,18 +521,19 @@ func checkReadAt(t *testing.T, fsys *FS, name string, data []byte) {
 	}
 }
 
-// configs are the mkfs.erofs arguments of the images tested, each a
-// layout or feature of the format. Those of mkfs.erofs 1.9, which no
-// longer keeps mtimes exact, have their mtimes checked to the second.
+// configs are the mkfs.erofs arguments of the images tested, each for a
+// layout or feature of the format. Images built with mkfs.erofs 1.9,
+// which no longer keeps mtimes exact, have their mtimes checked only to
+// the second.
 var configs = []struct {
 	name string
 	args []string
-	// dirOnly is set of an image mkfs.erofs 1.8.6 can't build right
-	// from a tar archive.
+	// dirOnly is set for an image that mkfs.erofs 1.8.6 can't build
+	// correctly from a tar archive.
 	dirOnly bool
-	// hints are given with --compress-hints if set.
+	// hints, if set, are given with --compress-hints.
 	hints string
-	// version is the version of mkfs.erofs needed, if set.
+	// version, if set, is the version of mkfs.erofs needed.
 	version []int
 }{
 	{"plain", nil, false, "", nil},
@@ -612,7 +618,7 @@ func TestImages(t *testing.T) {
 }
 
 func TestFSTest(t *testing.T) {
-	// But for the symlink to nothing, which fstest takes for an error.
+	// Leave out the dangling symlink, which fstest treats as an error.
 	var ents []testEntry
 	for _, e := range testTree() {
 		if e.name != "longlink" {
@@ -670,7 +676,7 @@ func TestDirEntryOpen(t *testing.T) {
 	if _, err := fsys.Open(dir); !errors.Is(err, ErrInvalid) {
 		t.Errorf("Open(%q): %v, want %v", dir, err, ErrInvalid)
 	}
-	// open opens each of d's entries by its DirEntry.
+	// open opens each of d's entries through its DirEntry.
 	open := func(d fs.ReadDirFile) map[string]fs.File {
 		t.Helper()
 		children, err := d.ReadDir(-1)
@@ -713,12 +719,14 @@ func TestDirEntryOpen(t *testing.T) {
 
 func TestDirEntryCorruptName(t *testing.T) {
 	for _, c := range []byte{'/', 0} {
-		// "c" after it, as a block's last name ends at a zero.
+		// "c" comes after it, since a block's last name may end at a
+		// zero.
 		ents := []testEntry{
 			{name: "a-b", typ: tar.TypeReg, mode: 0o644},
 			{name: "c", typ: tar.TypeReg, mode: 0o644},
 		}
-		// The directory may be in the super block's block.
+		// The directory may be in the superblock's block, so leave out
+		// the checksum.
 		img, _ := mkfs(t, ents, false, "-Enosbcrc")
 		data, err := os.ReadFile(img)
 		if err != nil {
@@ -748,7 +756,7 @@ func TestExtraDevice(t *testing.T) {
 	}
 	ents := writeDir(t, testTree(), src)
 	img, blob := filepath.Join(dir, "image.erofs"), filepath.Join(dir, "blob")
-	// Which mkfs.erofs doesn't create.
+	// mkfs.erofs doesn't create the blob file itself.
 	if err := os.WriteFile(blob, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}

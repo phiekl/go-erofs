@@ -4,13 +4,13 @@
 
 package erofs
 
-// decodeLZ4 decodes the LZ4 block in, to fill out. With partial, it stops
-// once out is full, and else in must end there, as LZ4_decompress_safe
-// and LZ4_decompress_safe_partial take a block.
+// decodeLZ4 decodes the LZ4 block in to fill out. If partial is set, it
+// stops once out is full, as LZ4_decompress_safe_partial does. Otherwise
+// in must end there too, as LZ4_decompress_safe requires.
 func decodeLZ4(in, out []byte, partial bool) error {
 	i, o := 0, 0
-	// length reads the rest of a length from in, after the 15 of its
-	// token's bits.
+	// length reads the remaining bytes of a length from in, after its
+	// 4-bit token field held the maximum of 15.
 	length := func(n int) (int, bool) {
 		for {
 			if i >= len(in) {
@@ -19,7 +19,7 @@ func decodeLZ4(in, out []byte, partial bool) error {
 			b := in[i]
 			i++
 			n += int(b)
-			// Of no pcluster.
+			// No pcluster is this large.
 			if n > 1<<30 {
 				return 0, false
 			}
@@ -78,7 +78,7 @@ func decodeLZ4(in, out []byte, partial bool) error {
 			}
 			match = len(out) - o
 		}
-		// Byte by byte where the match overlaps what it copies.
+		// Copy byte by byte when the match overlaps the bytes it copies.
 		if offset >= match {
 			copy(out[o:o+match], out[o-offset:])
 		} else {

@@ -17,8 +17,8 @@ import (
 	"pxy.se/go/erofs/internal/testtools"
 )
 
-// fuzzTree is a small tree of each kind of entry, for images to seed
-// fuzzing with.
+// fuzzTree is a small tree with each kind of entry, for building the
+// images that seed fuzzing.
 func fuzzTree() []testEntry {
 	t0 := time.Unix(1700000000, 0)
 	text := []byte(strings.Repeat("some text, compressing well\n", 300))
@@ -43,7 +43,8 @@ func FuzzOpen(f *testing.F) {
 			{"-zdeflate", "-C16384"},
 			{"-zzstd", "-Efragments,dedupe"},
 		} {
-			// Without a checksum, which changes to the super block break.
+			// Leave out the checksum, which changes to the superblock
+			// would break.
 			img, _ := mkfs(f, fuzzTree(), false, append(args, "-Enosbcrc")...)
 			data, err := os.ReadFile(img)
 			if err != nil {
