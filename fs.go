@@ -424,10 +424,13 @@ func (f *file) Seek(offset int64, whence int) (int64, error) {
 		return 0, errClosed
 	}
 	switch whence {
+	case io.SeekStart:
 	case io.SeekCurrent:
 		offset += f.off
 	case io.SeekEnd:
 		offset += int64(f.vi.size)
+	default:
+		return 0, &fs.PathError{Op: "seek", Path: f.name, Err: fs.ErrInvalid}
 	}
 	if offset < 0 {
 		return 0, &fs.PathError{Op: "seek", Path: f.name, Err: fs.ErrInvalid}

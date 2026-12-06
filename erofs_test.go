@@ -833,3 +833,22 @@ func TestConcurrentReadAt(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSeekWhence(t *testing.T) {
+	img, _ := mkfs(t, testTree(), false)
+	f, err := openImage(t, img).Open("text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	s := f.(io.Seeker)
+	if _, err := s.Seek(5, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Seek(11, 99); !errors.Is(err, fs.ErrInvalid) {
+		t.Errorf("Seek of whence 99: %d, %v, want %v", n, err, fs.ErrInvalid)
+	}
+	if n, err := s.Seek(0, io.SeekCurrent); n != 5 || err != nil {
+		t.Errorf("position after the invalid Seek: %d, %v, want 5", n, err)
+	}
+}
