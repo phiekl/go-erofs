@@ -243,7 +243,7 @@ func (d *dataReader) decompress(m mapping) error {
 }
 
 // sharedData reads the packed or metabox inode's data. It loads the inode
-// the first time it is used, and is safe for concurrent use.
+// on demand and retries on the next read if loading fails.
 type sharedData struct {
 	fsys *FS
 	nid  uint64
@@ -251,29 +251,23 @@ type sharedData struct {
 	// zeroNid is set if nid 0 is a real inode rather than meaning none.
 	zeroNid bool
 
-	once sync.Once
-	err  error
-	mu   sync.Mutex
-	r    *dataReader
+	// mu protects initialization and use of r.
+	mu sync.Mutex
+	r  *dataReader
 }
 
 func (s *sharedData) ReadAt(p []byte, off int64) (int, error) {
-	s.once.Do(func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.r == nil {
 		if s.nid == 0 && !s.zeroNid {
-			s.err = errCorrupt("no %s", s.what)
-			return
+			return 0, errCorrupt("no %s", s.what)
 		}
 		vi, err := s.fsys.inode(s.nid)
 		if err != nil {
-			s.err = fmt.Errorf("%s: %w", s.what, err)
-			return
+			return 0, fmt.Errorf("%s: %w", s.what, err)
 		}
 		s.r = &dataReader{vi: vi}
-	})
-	if s.err != nil {
-		return 0, s.err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.r.ReadAt(p, off)
 }

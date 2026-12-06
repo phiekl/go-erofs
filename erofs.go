@@ -115,9 +115,9 @@ type FS struct {
 	// flat indicates that extra devices are read through the image reader.
 	flat bool
 
-	prefixesOnce sync.Once
+	prefixesMu   sync.Mutex
 	prefixes     []longPrefix
-	prefixesErr  error
+	prefixesRead bool
 
 	packed  sharedData
 	metabox sharedData

@@ -884,6 +884,55 @@ func TestExtentFormats(t *testing.T) {
 	}
 }
 
+// flakyReader fails reads between lo and hi while fail is set.
+type flakyReader struct {
+	r      io.ReaderAt
+	lo, hi int64
+	fail   bool
+}
+
+var errFlaky = errors.New("passing read error")
+
+func (r *flakyReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.fail && off < r.hi && off+int64(len(p)) > r.lo {
+		return 0, errFlaky
+	}
+	return r.r.ReadAt(p, off)
+}
+
+// TestPassingErrors tests that a temporary reader error while loading the
+// packed inode, and the long xattr prefixes in it, doesn't stick once the
+// reader recovers.
+func TestPassingErrors(t *testing.T) {
+	img, ents := mkfs(t, testTree(), true, "-zlz4", "-Efragments", "--xattr-prefix=user.long.prefix.")
+	if !slices.ContainsFunc(ents, func(e testEntry) bool { return len(e.xattrs) > 0 }) {
+		t.Skip("no xattrs to make on this system")
+	}
+	b, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &flakyReader{r: bytes.NewReader(b)}
+	fsys, err := Open(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fsys.packedNid == 0 || fsys.prefixCount == 0 || fsys.compat&featureCompatPlainXattrPrefix != 0 {
+		t.Fatalf("packed nid %d, %d long prefixes, compat 0x%x: not of prefixes in the packed inode", fsys.packedNid, fsys.prefixCount, fsys.compat)
+	}
+	r.lo = int64(fsys.metaBlkAddr<<fsys.blkBits + fsys.packedNid<<islotBits)
+	r.hi = r.lo + compactInodeSize
+	r.fail = true
+	if _, err := fsys.Stat("attrs"); !errors.Is(err, errFlaky) {
+		t.Errorf("Stat while the packed inode fails: %v, want %v", err, errFlaky)
+	}
+	if _, err := fsys.ReadFile("text"); !errors.Is(err, errFlaky) {
+		t.Errorf("ReadFile while the packed inode fails: %v, want %v", err, errFlaky)
+	}
+	r.fail = false
+	checkTree(t, fsys, ents, false)
+}
+
 func TestConcurrentReadAt(t *testing.T) {
 	img, _ := mkfs(t, testTree(), false, "-zlz4")
 	fsys := openImage(t, img)

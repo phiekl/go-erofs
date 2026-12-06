@@ -109,13 +109,19 @@ type longPrefix struct {
 	infix string
 }
 
-// longPrefixes returns the long xattr name prefixes, reading them the
-// first time it is called.
+// longPrefixes caches the long xattr name prefixes after a successful load
+// and retries on the next access if loading fails.
 func (f *FS) longPrefixes() ([]longPrefix, error) {
-	f.prefixesOnce.Do(func() {
-		f.prefixes, f.prefixesErr = f.readLongPrefixes()
-	})
-	return f.prefixes, f.prefixesErr
+	f.prefixesMu.Lock()
+	defer f.prefixesMu.Unlock()
+	if !f.prefixesRead {
+		prefixes, err := f.readLongPrefixes()
+		if err != nil {
+			return nil, err
+		}
+		f.prefixes, f.prefixesRead = prefixes, true
+	}
+	return f.prefixes, nil
 }
 
 func (f *FS) readLongPrefixes() ([]longPrefix, error) {
