@@ -775,6 +775,9 @@ func TestExtraDevice(t *testing.T) {
 	if _, err := Open(fsys.r, WithExtraDevices(fsys.r, fsys.r)); err == nil {
 		t.Error("opening with two devices of one succeeded")
 	}
+	if _, err := openImage(t, img, WithExtraDevices(nil)).ReadFile("text"); !errors.Is(err, ErrNoDevice) {
+		t.Errorf("reading with a nil device: %v, want %v", err, ErrNoDevice)
+	}
 
 	b, err := os.Open(blob)
 	if err != nil {
@@ -782,6 +785,77 @@ func TestExtraDevice(t *testing.T) {
 	}
 	defer func() { _ = b.Close() }()
 	checkTree(t, openImage(t, img, WithExtraDevices(b)), ents, false)
+
+	// In a flattened image, the blob is in the image starting at the block
+	// of its unified address. Linux reads it there when the device isn't
+	// given.
+	d := fsys.devices[0]
+	if d.uniaddr == 0 {
+		t.Fatal("mkfs.erofs gave the blob no unified address")
+	}
+	flat := make([]byte, d.uniaddr<<fsys.blkBits)
+	imgData, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imgData) > len(flat) {
+		t.Fatalf("image of %d bytes past the blob at %d", len(imgData), len(flat))
+	}
+	copy(flat, imgData)
+	blobData, err := os.ReadFile(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat = append(flat, blobData...)
+	flatPath := filepath.Join(dir, "flat.erofs")
+	if err := os.WriteFile(flatPath, flat, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checkTree(t, openImage(t, flatPath), ents, false)
+}
+
+// TestUnifiedAddress tests reads at image addresses that a device is
+// mapped to. mkfs.erofs doesn't write such images for a blob.
+func TestUnifiedAddress(t *testing.T) {
+	const blkBits = 12
+	image := bytes.Repeat([]byte{1}, 3<<blkBits)
+	buf := make([]byte, 1<<blkBits)
+	for _, c := range []struct {
+		name    string
+		flat    bool
+		dev     io.ReaderAt
+		uniaddr uint64
+		id      uint16
+		pa      uint64
+		want    error
+	}{
+		// The device has 4 blocks from block 2, and the image holds one
+		// of them.
+		{"flat in the image", true, nil, 2, 0, 2 << blkBits, nil},
+		{"flat past the image", true, nil, 2, 0, 3 << blkBits, ErrNoDevice},
+		{"flat device in the image", true, nil, 2, 1, 0, nil},
+		{"flat device past the image", true, nil, 2, 1, 1 << blkBits, ErrNoDevice},
+		{"flat past the device", true, nil, 2, 1, 4 << blkBits, ErrInvalid},
+		{"flat across the device's end", true, nil, 2, 1, 3<<blkBits + 2048, ErrInvalid},
+		{"flat without a unified address", true, nil, 0, 1, 0, ErrNoDevice},
+		{"nil device", false, nil, 2, 0, 2 << blkBits, ErrNoDevice},
+		{"nil device of id", false, nil, 2, 1, 0, ErrNoDevice},
+		{"device", false, bytes.NewReader(make([]byte, 4<<blkBits)), 2, 0, 3 << blkBits, nil},
+	} {
+		f := &FS{
+			r:       bytes.NewReader(image),
+			blkBits: blkBits,
+			devices: []device{{r: c.dev, blocks: 4, uniaddr: c.uniaddr}},
+			flat:    c.flat,
+		}
+		r, pa, err := f.mapDevice(c.id, c.pa)
+		if err == nil {
+			err = readFull(r, buf, int64(pa))
+		}
+		if !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
+	}
 }
 
 func TestConcurrentReadAt(t *testing.T) {

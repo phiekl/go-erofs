@@ -67,7 +67,7 @@ func listFiles(path string) error {
   deduplicated and interlaced pclusters, and the extent records of 48-bit
   images.
 - Uncompressed files may use a flat layout, inline tails, or chunks. Chunks
-  can be stored on extra devices given with `WithExtraDevices`.
+  can be stored on extra devices or embedded in a flattened image.
 - Images with newer features can be read too, such as 48-bit block
   addresses, the metabox inode for compressed metadata, compact inodes with
   their own mtimes, long xattr name prefixes and omitted `.` entries.
@@ -90,8 +90,13 @@ these changes:
 - `Stat.Mtime` is signed, so that it can hold an mtime before 1970, and
   `Stat.Rdev` is a Linux `dev_t`. `Stat.UnixMode` is the mode as recorded in
   the image.
-- An image with extra devices can be opened without them, and reading data
-  stored on one returns `ErrNoDevice`.
+- `Open` can read an image with extra devices from a single reader. When
+  no extra device readers are supplied, it treats the image as flattened and
+  reads each device at its nonzero unified block address. Any bytes in the
+  declared device range are read as device data, including padding. Reading
+  an unmapped device or reaching the end of the image reader before a mapped
+  read completes returns `ErrNoDevice`. A read outside the declared device
+  range returns `ErrInvalid`.
 - Paths are those that `fs.ValidPath` accepts, without a leading `/`.
 
 ## Restricted processes

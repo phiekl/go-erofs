@@ -5,11 +5,11 @@
 
 // Package erofs reads EROFS images through [io/fs], compressed or not.
 //
-// [Open] reads an image's superblock and returns an [FS]. Its files are
-// read the way Linux reads them: compressed files are decompressed, chunks
-// are read from the extra devices given with [WithExtraDevices], and holes
-// read as zeros. The [fs.FileInfo] of an entry gives its inode as a
-// [*Stat] from Sys.
+// [Open] reads an image's superblock and returns an [FS]. Compressed files
+// are decompressed, and holes read as zeros. Data on extra devices is read
+// through readers supplied with [WithExtraDevices] or through the image
+// reader for a flattened image. The [fs.FileInfo] of an entry gives its
+// inode as a [*Stat] from Sys.
 //
 // This package is derived from the EROFS project's [go-erofs], which reads
 // only uncompressed images. The writer has been removed, and support has
@@ -25,6 +25,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
 	"sync"
 )
 
@@ -51,9 +52,10 @@ var (
 	// ErrLoop is returned when a path goes through too many symlinks.
 	ErrLoop = fmt.Errorf("too many symlinks: %w", ErrInvalid)
 
-	// ErrNoDevice is returned when reading data on an extra device that
-	// wasn't given.
-	ErrNoDevice = errors.New("extra device not given")
+	// ErrNoDevice indicates that extra device data is unavailable. It is
+	// returned for a nil device reader or when a flattened image has no
+	// mapping for the device or ends before the requested bytes are read.
+	ErrNoDevice = errors.New("extra device data not available")
 )
 
 // errCorrupt returns an error that wraps ErrInvalid, with a message
@@ -69,8 +71,15 @@ type options struct {
 // OpenOpt is an option for Open.
 type OpenOpt func(*options)
 
-// WithExtraDevices supplies the image's extra devices, in the order of
-// its device table. Chunks and blobs are read from them.
+// WithExtraDevices supplies one reader per extra device, in device-table
+// order. A nil reader leaves that device unavailable.
+//
+// With no extra device readers, [Open] treats the image as flattened. A
+// nonzero unified block address gives the start of a device's range in the
+// image reader. Any bytes within that range are read as device data,
+// including padding. Reads outside the declared range return [ErrInvalid].
+// Reading a device whose unified address is zero, or reaching the end of
+// the image reader before a mapped read completes, returns [ErrNoDevice].
 func WithExtraDevices(devices ...io.ReaderAt) OpenOpt {
 	return func(o *options) {
 		o.extraDevices = append(o.extraDevices, devices...)
@@ -103,6 +112,8 @@ type FS struct {
 	prefixCount  uint8
 	devices      []device
 	deviceIDMask uint16
+	// flat indicates that extra devices are read through the image reader.
+	flat bool
 
 	prefixesOnce sync.Once
 	prefixes     []longPrefix
@@ -112,8 +123,8 @@ type FS struct {
 	metabox sharedData
 }
 
-// device is an extra device of the image, blocks blocks long. If uniaddr
-// isn't 0, the device is mapped into the image starting at block uniaddr.
+// device describes an extra device in the image's device table. A nonzero
+// uniaddr gives its first block in the image's unified address space.
 type device struct {
 	r               io.ReaderAt
 	blocks, uniaddr uint64
@@ -255,6 +266,8 @@ func (f *FS) readDevices(sb []byte, readers []io.ReaderAt) error {
 	if n == 0 {
 		return nil
 	}
+	// Use flattened mode when no extra device readers were supplied.
+	f.flat = len(readers) == 0
 	mask := uint32(1)
 	for mask < uint32(n)+1 {
 		mask <<= 1
@@ -284,13 +297,32 @@ func (f *FS) readDevices(sb []byte, readers []io.ReaderAt) error {
 
 // mapDevice returns the reader and position for the physical address pa
 // on device id. With id 0, pa is on the image or on a device mapped into
-// the image's unified address space.
+// the image's unified address space. It works like Linux's erofs_map_dev,
+// except that it is stricter with a flattened image:
+//   - It rejects a device whose unified address is 0. Linux reads such a
+//     device from the start of the image.
+//   - It doesn't let a read go past the end of a device, whether the read
+//     is on the device or at a unified address inside it. Linux reads on
+//     into whatever follows the device in the image, and with id 0 it
+//     doesn't look at the devices at all.
+//
+// Both cases return an error that says so.
 func (f *FS) mapDevice(id uint16, pa uint64) (io.ReaderAt, uint64, error) {
 	if id != 0 {
 		if int(id) > len(f.devices) {
 			return nil, 0, errCorrupt("device %d of %d", id, len(f.devices))
 		}
 		d := f.devices[id-1]
+		if f.flat {
+			r, err := f.flatDevice(id)
+			if err != nil {
+				return nil, 0, err
+			}
+			if pa >= uint64(r.end-r.start) {
+				return nil, 0, errCorrupt("position %d is past the end of device %d, of %d blocks, in the flattened image", pa, id, d.blocks)
+			}
+			return r, uint64(r.start) + pa, nil
+		}
 		if d.r == nil {
 			return nil, 0, fmt.Errorf("device %d: %w", id, ErrNoDevice)
 		}
@@ -302,13 +334,61 @@ func (f *FS) mapDevice(id uint16, pa uint64) (io.ReaderAt, uint64, error) {
 		}
 		start, length := d.uniaddr<<f.blkBits, d.blocks<<f.blkBits
 		if pa >= start && pa-start < length {
+			id := uint16(i + 1)
+			if f.flat {
+				// In a flattened image, pa is already the position in the
+				// image reader. Reading it through the device's reader
+				// still bounds the read to the device and reports
+				// ErrNoDevice if the image ends early.
+				r, err := f.flatDevice(id)
+				if err != nil {
+					return nil, 0, err
+				}
+				return r, pa, nil
+			}
 			if d.r == nil {
-				return nil, 0, fmt.Errorf("device %d: %w", i+1, ErrNoDevice)
+				return nil, 0, fmt.Errorf("device %d: %w", id, ErrNoDevice)
 			}
 			return d.r, pa - start, nil
 		}
 	}
 	return f.r, pa, nil
+}
+
+// flatDevice returns a reader for extra device id in a flattened image.
+func (f *FS) flatDevice(id uint16) (flatDevice, error) {
+	d := f.devices[id-1]
+	// A zero unified address leaves the device unmapped, although Linux
+	// would read it from the start of the image.
+	if d.uniaddr == 0 {
+		return flatDevice{}, fmt.Errorf("device %d has no unified address, so it isn't in the flattened image; pass the devices with WithExtraDevices: %w", id, ErrNoDevice)
+	}
+	limit := uint64(math.MaxInt64) >> f.blkBits
+	if d.uniaddr > limit || d.blocks > limit || d.blocks > limit-d.uniaddr {
+		return flatDevice{}, errCorrupt("device %d of %d blocks from block %d", id, d.blocks, d.uniaddr)
+	}
+	start := int64(d.uniaddr << f.blkBits)
+	return flatDevice{r: f.r, id: id, start: start, end: start + int64(d.blocks<<f.blkBits)}, nil
+}
+
+// flatDevice limits reads to an extra device's declared byte range within
+// the image reader. It reports ErrNoDevice if the image reader ends before
+// a read within that range completes.
+type flatDevice struct {
+	r          io.ReaderAt
+	id         uint16
+	start, end int64
+}
+
+func (d flatDevice) ReadAt(p []byte, off int64) (int, error) {
+	if off < d.start || off > d.end || int64(len(p)) > d.end-off {
+		return 0, errCorrupt("reading %d bytes at %d would go past the end of device %d in the flattened image", len(p), off, d.id)
+	}
+	n, err := d.r.ReadAt(p, off)
+	if n < len(p) && (err == nil || err == io.EOF) {
+		err = fmt.Errorf("the flattened image ends before the end of device %d: %w", d.id, ErrNoDevice)
+	}
+	return n, err
 }
 
 // blockSize returns the size of a block.
