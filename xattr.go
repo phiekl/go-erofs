@@ -128,12 +128,13 @@ func (f *FS) readLongPrefixes() ([]longPrefix, error) {
 	if f.prefixCount == 0 {
 		return nil, nil
 	}
-	// Long prefixes are in the metabox or packed inode, unless they are
-	// stored plain.
+	// Long prefixes are in the metabox inode, whatever its nid, or in the
+	// packed inode, unless they are stored plain (see
+	// erofs_xattr_prefixes_init).
 	var r io.ReaderAt = f.r
 	if f.compat&featureCompatPlainXattrPrefix == 0 {
 		switch {
-		case f.incompat&featureIncompatMetabox != 0 && f.metaboxNid != 0:
+		case f.incompat&featureIncompatMetabox != 0:
 			r = &f.metabox
 		case f.packedNid != 0:
 			r = &f.packed

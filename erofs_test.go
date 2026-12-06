@@ -933,6 +933,46 @@ func TestPassingErrors(t *testing.T) {
 	checkTree(t, fsys, ents, false)
 }
 
+// TestMetaboxNidZeroPrefixes tests that long xattr prefixes are read from
+// a metabox inode with nid 0, as with any other nid.
+func TestMetaboxNidZeroPrefixes(t *testing.T) {
+	le := binary.LittleEndian
+	img := make([]byte, 3<<12)
+	// The metabox inode has nid 0 in block 1, with 4096 bytes of data at
+	// block 2. A regular inode with nid 1 follows it.
+	le.PutUint16(img[4096+4:], modeRegular|0o644)
+	le.PutUint32(img[4096+8:], 4096)
+	le.PutUint32(img[4096+16:], 2)
+	// The metabox inode holds the prefix: user. and an infix. Another
+	// prefix at the image's start would be read if the prefixes were
+	// wrongly taken as plain.
+	le.PutUint16(img[2<<12:], 5)
+	img[2<<12+2] = 1
+	copy(img[2<<12+3:], "box.")
+	le.PutUint16(img, 5)
+	img[2] = 6
+	copy(img[3:], "bad.")
+	// The regular inode has one xattr with the long prefix, after the
+	// 12-byte xattr header.
+	in := img[4096+32:]
+	le.PutUint16(in[2:], 3)
+	le.PutUint16(in[4:], modeRegular|0o644)
+	x := in[32+12:]
+	x[0], x[1] = 1, 0x80
+	le.PutUint16(x[2:], 1)
+	x[4], x[5] = 'a', 'v'
+	f := &FS{r: bytes.NewReader(img), blkBits: 12, incompat: featureIncompatMetabox, metaBlkAddr: 1, prefixCount: 1}
+	f.metabox = sharedData{fsys: f, what: "metabox inode", zeroNid: true}
+	f.packed = sharedData{fsys: f, what: "packed inode"}
+	vi, err := f.inode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attrs, err := vi.xattrs(); err != nil || len(attrs) != 1 || attrs["user.box.a"] != "v" {
+		t.Errorf("xattrs %q, %v, want user.box.a", attrs, err)
+	}
+}
+
 func TestConcurrentReadAt(t *testing.T) {
 	img, _ := mkfs(t, testTree(), false, "-zlz4")
 	fsys := openImage(t, img)
