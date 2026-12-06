@@ -852,3 +852,74 @@ func TestSeekWhence(t *testing.T) {
 		t.Errorf("position after the invalid Seek: %d, %v, want 5", n, err)
 	}
 }
+
+// eofReader reads b and returns io.EOF with any read that reaches its
+// end, full or not, as io.ReaderAt allows.
+type eofReader struct{ b []byte }
+
+func (r eofReader) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(r.b)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[off:])
+	if off+int64(n) == int64(len(r.b)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// errReader reads b and fails with err past n bytes. If full is set, it
+// instead returns the whole read along with err.
+type errReader struct {
+	b    []byte
+	n    int64
+	err  error
+	full bool
+}
+
+func (r errReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.full {
+		if off >= int64(len(r.b)) {
+			return 0, io.EOF
+		}
+		n := copy(p, r.b[off:])
+		if off+int64(len(p)) > r.n {
+			return n, r.err
+		}
+		return n, nil
+	}
+	end := min(off+int64(len(p)), r.n, int64(len(r.b)))
+	if off >= end {
+		return 0, r.err
+	}
+	n := copy(p, r.b[off:end])
+	if n < len(p) {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func TestReaderAtErrors(t *testing.T) {
+	// An image of one block, so the checksum read goes to its end.
+	img, _ := mkfs(t, nil, true)
+	b, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys, err := Open(eofReader{b})
+	if err != nil {
+		t.Fatalf("Open of a reader of io.EOF at the end: %v", err)
+	}
+	if len(b) != 1<<fsys.blkBits || fsys.compat&featureCompatSuperChecksum == 0 {
+		t.Fatalf("image of %d bytes, compat 0x%x, not of a checksummed block", len(b), fsys.compat)
+	}
+
+	errRead := errors.New("read failed")
+	for _, n := range []int64{superOffset + 64, superOffset + superBaseSize + 4, 2048} {
+		for _, full := range []bool{false, true} {
+			if _, err := Open(errReader{b, n, errRead, full}); !errors.Is(err, errRead) {
+				t.Errorf("Open of a read failing past %d, full %v: %v, want %v", n, full, err, errRead)
+			}
+		}
+	}
+}

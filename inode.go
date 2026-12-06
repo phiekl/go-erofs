@@ -84,12 +84,14 @@ func (f *FS) inode(nid uint64) (*inode, error) {
 func (vi *inode) read() error {
 	f := vi.fsys
 	buf := make([]byte, extendedInodeSize)
+	// If a compact inode ends the image, a short read just means that the
+	// read reached the end.
 	n, err := vi.meta.ReadAt(buf, int64(vi.loc))
-	if n < compactInodeSize {
-		if err == nil || err == io.EOF {
-			return errCorrupt("beyond the end")
-		}
+	if err != nil && err != io.EOF {
 		return err
+	}
+	if n < compactInodeSize {
+		return errCorrupt("beyond the end")
 	}
 	le := binary.LittleEndian
 	ifmt := le.Uint16(buf)

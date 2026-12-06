@@ -128,11 +128,14 @@ func Open(r io.ReaderAt, opts ...OpenOpt) (*FS, error) {
 		opt(&o)
 	}
 	sb := make([]byte, superMaxSize)
-	if n, err := r.ReadAt(sb, superOffset); n < superBaseSize {
-		if err == nil || err == io.EOF {
-			return nil, fmt.Errorf("image too short for a super block: %w", ErrInvalidSuperblock)
-		}
-		return nil, err
+	// In an image shorter than the largest superblock, a short read just
+	// means that the read reached the end of the image.
+	n, err := r.ReadAt(sb, superOffset)
+	if err != nil && err != io.EOF {
+		return nil, fmt.Errorf("reading the super block: %w", err)
+	}
+	if n < superBaseSize {
+		return nil, fmt.Errorf("image too short for a super block: %w", ErrInvalidSuperblock)
 	}
 	le := binary.LittleEndian
 	if le.Uint32(sb) != superMagic {
@@ -205,7 +208,7 @@ func (f *FS) checkChecksum(sum uint32) error {
 	}
 	n -= 8
 	data := make([]byte, n)
-	if _, err := f.r.ReadAt(data, superOffset+8); err != nil {
+	if err := readFull(f.r, data, superOffset+8); err != nil {
 		return fmt.Errorf("reading the super block's block: %w", err)
 	}
 	// This is Linux's crc32c, which skips Go's inversions. The seed is its
@@ -331,12 +334,14 @@ func readFull(r io.ReaderAt, b []byte, off int64) error {
 	if off < 0 {
 		return errCorrupt("negative position %d", off)
 	}
+	// Any error other than io.EOF comes from the reader, so return it even
+	// after a full read.
 	n, err := r.ReadAt(b, off)
-	if n == len(b) {
-		return nil
+	if err != nil && err != io.EOF {
+		return err
 	}
-	if err == nil || err == io.EOF {
+	if n < len(b) {
 		return errCorrupt("%d bytes at %d beyond the end", len(b), off)
 	}
-	return err
+	return nil
 }
