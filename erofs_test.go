@@ -7,6 +7,7 @@ package erofs
 import (
 	"archive/tar"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -854,6 +855,31 @@ func TestUnifiedAddress(t *testing.T) {
 		}
 		if !errors.Is(err, c.want) || (c.want == nil && err != nil) {
 			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
+	}
+}
+
+// TestExtentFormats tests extent records whose format names no known
+// algorithm. Linux refuses to read them, rather than reading them as
+// uncompressed data.
+func TestExtentFormats(t *testing.T) {
+	le := binary.LittleEndian
+	for _, format := range []uint32{5, 6, 7} {
+		img := make([]byte, 2<<12)
+		// The map header follows a 32-byte compact inode at 0, with one
+		// 16-byte extent record.
+		le.PutUint32(img[32:], 1)
+		le.PutUint16(img[36:], adviseExtents|2<<1)
+		// The record maps 4096 bytes from offset 0 to block 1.
+		le.PutUint32(img[48:], format<<28|4096)
+		le.PutUint32(img[52:], 4096)
+		copy(img[4096:], bytes.Repeat([]byte("raw!"), 1024))
+		r := bytes.NewReader(img)
+		f := &FS{r: r, blkBits: 12, algs: 1 << compressLZ4}
+		vi := &inode{fsys: f, meta: r, isize: 32, layout: layoutCompressed, size: 4096, mode: modeRegular}
+		b := make([]byte, 8)
+		if n, err := (&dataReader{vi: vi}).ReadAt(b, 0); !errors.Is(err, ErrNotImplemented) {
+			t.Errorf("format %d: read %q, %v, want %v", format, b[:n], err, ErrNotImplemented)
 		}
 	}
 }

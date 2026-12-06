@@ -543,6 +543,11 @@ func (vi *inode) mapExtents(m *mapping) error {
 			}
 			m.plen &= extentPlenMask
 			switch {
+			case format > compressMax:
+				// Like Linux, fail for an algorithm it doesn't know.
+				// Shifted and interlaced data have no format number, so
+				// they don't count.
+				return fmt.Errorf("extent of compression format %d: %w", format, ErrNotImplemented)
 			case format != 0:
 				m.alg = uint8(format - 1)
 			case interlaced && (m.pa|m.plen)&bmask == 0:
