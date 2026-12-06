@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -781,4 +782,54 @@ func TestExtraDevice(t *testing.T) {
 	}
 	defer func() { _ = b.Close() }()
 	checkTree(t, openImage(t, img, WithExtraDevices(b)), ents, false)
+}
+
+func TestConcurrentReadAt(t *testing.T) {
+	img, _ := mkfs(t, testTree(), false, "-zlz4")
+	fsys := openImage(t, img)
+	want, err := fsys.ReadFile("text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fsys.Open("text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	ra := f.(io.ReaderAt)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			buf := make([]byte, 3000)
+			for i := range 100 {
+				off := (i*7919 + g*104729) % (len(want) - len(buf))
+				if n, err := ra.ReadAt(buf, int64(off)); n != len(buf) || err != nil || !bytes.Equal(buf, want[off:off+len(buf)]) {
+					t.Errorf("ReadAt at %d read %d bytes, %v, not the data", off, n, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	// Close the file during reads.
+	closing, err := fsys.Open("text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		wg.Go(func() {
+			buf := make([]byte, 3000)
+			for range 20 {
+				if _, err := closing.(io.ReaderAt).ReadAt(buf, 0); err != nil && !errors.Is(err, errClosed) {
+					t.Errorf("ReadAt with Close: %v", err)
+					return
+				}
+			}
+		})
+	}
+	if err := closing.Close(); err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
 }

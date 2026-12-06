@@ -77,8 +77,9 @@ func WithExtraDevices(devices ...io.ReaderAt) OpenOpt {
 	}
 }
 
-// FS is an EROFS image. Its methods are safe for concurrent use, but each
-// file it opens must be read by one goroutine at a time.
+// FS is an EROFS image. Its methods are safe for concurrent use.
+// On an open file, concurrent ReadAt calls are safe and can overlap Close.
+// Serialize other operations on the same file.
 type FS struct {
 	r       io.ReaderAt
 	blkBits uint

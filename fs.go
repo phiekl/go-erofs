@@ -14,6 +14,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -370,8 +371,11 @@ func (d *DirEntry) String() string { return fs.FormatDirEntry(d) }
 type file struct {
 	vi   *inode
 	name string
-	r    dataReader
-	off  int64
+	// mu protects the reader's compression state and serializes ReadAt with
+	// Close.
+	mu  sync.Mutex
+	r   dataReader
+	off int64
 	// ents holds a directory's entries not yet returned by ReadDir, once
 	// they have been read.
 	ents []fs.DirEntry
@@ -403,6 +407,8 @@ func (f *file) Read(p []byte) (int, error) {
 
 // ReadAt reads the file's data at off.
 func (f *file) ReadAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	switch {
 	case f.vi == nil:
 		return 0, errClosed
@@ -461,6 +467,8 @@ func (f *file) ReadDir(n int) ([]fs.DirEntry, error) {
 }
 
 func (f *file) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.vi == nil {
 		return errClosed
 	}
