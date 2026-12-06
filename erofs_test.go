@@ -752,6 +752,165 @@ func TestDirEntryCorruptName(t *testing.T) {
 	}
 }
 
+func TestDirEntryUnknownType(t *testing.T) {
+	ents := []testEntry{
+		{name: "d", typ: tar.TypeDir, mode: 0o755},
+		{name: "d/f", typ: tar.TypeReg, mode: 0o644},
+	}
+	img, _ := mkfs(t, ents, false, "-Enosbcrc")
+	data, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds, err := Open(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := ds.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Find d's entry in the root by its nid and type. It follows the
+	// root's "..", which has the root's nid, unlike d's own ".", which is
+	// first in its block.
+	var de []byte
+	for _, e := range root {
+		if e.Name() == "d" {
+			de = binary.LittleEndian.AppendUint64(nil, e.(*DirEntry).e.nid)
+		}
+	}
+	i := -1
+	for j := 0; j+12 <= len(data); j += 4 {
+		if j >= 12 && bytes.Equal(data[j:j+8], de) && data[j+10] == ftDirectory &&
+			binary.LittleEndian.Uint64(data[j-12:]) == ds.rootNid {
+			if i >= 0 {
+				t.Fatal("entry of d found twice")
+			}
+			i = j
+		}
+	}
+	if i < 0 {
+		t.Fatal("entry of d not found")
+	}
+	for _, ft := range []byte{0, ftSymlink + 2} {
+		data[i+10] = ft
+		fsys, err := Open(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var walked []string
+		err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+			walked = append(walked, p)
+			return err
+		})
+		if want := []string{".", "d", "d/f"}; err != nil || !slices.Equal(walked, want) {
+			t.Errorf("WalkDir of d of type %d: %q, %v; want %q", ft, walked, err, want)
+		}
+		ents, err := fsys.ReadDir(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := ents[0]; d.Name() != "d" || !d.IsDir() || d.Type() != fs.ModeDir {
+			t.Errorf("entry of type %d: %v", ft, d)
+		}
+	}
+}
+
+// TestReadDirPassingError tests that when the inode of an entry of an
+// unknown type can't be read, ReadDir still returns the entries before it,
+// and that a File's ReadDir returns that entry once the inode can be read.
+func TestReadDirPassingError(t *testing.T) {
+	ents := []testEntry{
+		{name: "a", typ: tar.TypeReg, mode: 0o644},
+		{name: "z", typ: tar.TypeReg, mode: 0o644},
+	}
+	img, _ := mkfs(t, ents, false, "-Enosbcrc")
+	data, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &flakyReader{r: bytes.NewReader(data)}
+	fsys, err := Open(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := fsys.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(root) != 2 {
+		t.Fatalf("root entries: %v", root)
+	}
+	// Give z's entry, which follows a's, an unknown type.
+	nids := []uint64{root[0].(*DirEntry).e.nid, root[1].(*DirEntry).e.nid}
+	le := binary.LittleEndian
+	i := -1
+	for j := 0; j+24 <= len(data); j += 4 {
+		if le.Uint64(data[j:]) == nids[0] && le.Uint64(data[j+12:]) == nids[1] && data[j+22] == ftRegular {
+			if i >= 0 {
+				t.Fatal("entry of z found twice")
+			}
+			i = j + 12
+		}
+	}
+	if i < 0 {
+		t.Fatal("entry of z not found")
+	}
+	data[i+10] = 0
+	r.lo = int64(fsys.metaBlkAddr<<fsys.blkBits + nids[1]<<islotBits)
+	r.hi = r.lo + compactInodeSize
+	names := func(ents []fs.DirEntry) []string {
+		var s []string
+		for _, e := range ents {
+			s = append(s, e.Name())
+		}
+		return s
+	}
+
+	r.fail = true
+	got, err := fsys.ReadDir(".")
+	if !errors.Is(err, errFlaky) || !slices.Equal(names(got), []string{"a"}) {
+		t.Errorf("FS.ReadDir: %q, %v; want [a], %v", names(got), err, errFlaky)
+	}
+	for _, n := range []int{1, 0} {
+		r.fail = true
+		f, err := fsys.Open(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := f.(fs.ReadDirFile)
+		// ReadDir(1) stops before z, but ReadDir(0) reaches it.
+		var wantErr error
+		if n == 0 {
+			wantErr = errFlaky
+		}
+		got, err := d.ReadDir(n)
+		if !errors.Is(err, wantErr) || !slices.Equal(names(got), []string{"a"}) {
+			t.Errorf("ReadDir(%d): %q, %v; want [a], %v", n, names(got), err, wantErr)
+		}
+		if n == 1 {
+			got, err = d.ReadDir(n)
+			if !errors.Is(err, errFlaky) || len(got) != 0 {
+				t.Errorf("ReadDir(%d) of z: %q, %v; want [], %v", n, names(got), err, errFlaky)
+			}
+		}
+		r.fail = false
+		got, err = d.ReadDir(n)
+		if err != nil || len(got) != 1 || got[0].Name() != "z" || got[0].Type() != 0 {
+			t.Errorf("ReadDir(%d) after the error: %v, %v; want [z], nil", n, got, err)
+		}
+		if n == 1 {
+			if got, err := d.ReadDir(n); err != io.EOF {
+				t.Errorf("ReadDir(%d) at the end: %v, %v; want %v", n, got, err, io.EOF)
+			}
+		}
+		if f.(*file).ents != nil {
+			t.Errorf("ReadDir(%d) still holds the entries after returning them all", n)
+		}
+		f.Close()
+	}
+}
+
 func TestExtraDevice(t *testing.T) {
 	mkfsCmd := mkfsCommand(t)
 	dir := t.TempDir()

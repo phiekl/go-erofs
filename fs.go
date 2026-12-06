@@ -9,6 +9,7 @@ package erofs
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path"
@@ -226,6 +227,10 @@ func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err != nil {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
 	}
+	n, err := resolveTypes(ents)
+	if err != nil {
+		return ents[:n], &fs.PathError{Op: "readdir", Path: name, Err: err}
+	}
 	return ents, nil
 }
 
@@ -247,7 +252,8 @@ func (f *FS) ReadFile(name string) ([]byte, error) {
 	return b, nil
 }
 
-// dirEntries returns the entries of a directory, sorted by name.
+// dirEntries returns the entries of a directory, sorted by name. Entries
+// of an unknown type still need resolveTypes before they are returned.
 func dirEntries(vi *inode) ([]fs.DirEntry, error) {
 	ents, err := readDir(vi)
 	if err != nil {
@@ -259,6 +265,28 @@ func dirEntries(vi *inode) ([]fs.DirEntry, error) {
 	}
 	slices.SortFunc(out, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	return out, nil
+}
+
+// resolveTypes gets the type of each entry of an unknown type from its
+// inode. Linux reports such an entry as DT_UNKNOWN, and os.ReadDir then
+// gets its type with lstat. That way IsDir is true for a directory.
+//
+// If an inode can't be read, resolveTypes stops there and returns the
+// number of entries before it, which are ready to be returned, with the
+// error.
+func resolveTypes(ents []fs.DirEntry) (int, error) {
+	for i, d := range ents {
+		d := d.(*DirEntry)
+		if d.e.ftype != 0 && d.e.ftype <= ftSymlink {
+			continue
+		}
+		vi, err := d.fsys.inode(d.e.nid)
+		if err != nil {
+			return i, fmt.Errorf("entry %q: %w", d.e.name, err)
+		}
+		d.e.ftype = modeFtype(vi.mode)
+	}
+	return len(ents), nil
 }
 
 // stat returns the fs.FileInfo of vi, named base, including its xattrs.
@@ -440,7 +468,9 @@ func (f *file) Seek(offset int64, whence int) (int64, error) {
 }
 
 // ReadDir returns the next n entries of a directory, sorted by name, as
-// fs.ReadDirFile specifies.
+// fs.ReadDirFile specifies. If the inode of an entry of an unknown type
+// can't be read, it returns the entries before that one with the error, and
+// the next call starts again at that entry.
 func (f *file) ReadDir(n int) ([]fs.DirEntry, error) {
 	if f.vi == nil {
 		return nil, errClosed
@@ -455,17 +485,22 @@ func (f *file) ReadDir(n int) ([]fs.DirEntry, error) {
 		}
 		f.ents, f.read = ents, true
 	}
-	if n <= 0 {
-		ents := f.ents
-		f.ents = nil
-		return ents, nil
-	}
-	if len(f.ents) == 0 {
+	if n > 0 && len(f.ents) == 0 {
 		return nil, io.EOF
 	}
-	n = min(n, len(f.ents))
-	ents := f.ents[:n]
+	if n <= 0 || n > len(f.ents) {
+		n = len(f.ents)
+	}
+	n, err := resolveTypes(f.ents[:n])
+	ents := f.ents[:n:n]
 	f.ents = f.ents[n:]
+	if len(f.ents) == 0 {
+		// Don't keep the entries alive once they have all been returned.
+		f.ents = nil
+	}
+	if err != nil {
+		return ents, &fs.PathError{Op: "readdir", Path: f.name, Err: err}
+	}
 	return ents, nil
 }
 

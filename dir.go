@@ -157,6 +157,28 @@ func lookup(vi *inode, name string) (dirent, error) {
 	return dirent{}, fs.ErrNotExist
 }
 
+// modeFtype returns the directory entry file type for an inode's mode, or
+// 0 if the mode has no known type.
+func modeFtype(mode uint16) uint8 {
+	switch mode & modeTypeMask {
+	case modeRegular:
+		return ftRegular
+	case modeDir:
+		return ftDirectory
+	case modeChar:
+		return ftCharDevice
+	case modeBlock:
+		return ftBlockDevice
+	case modeFIFO:
+		return ftFIFO
+	case modeSocket:
+		return ftSocket
+	case modeSymlink:
+		return ftSymlink
+	}
+	return 0
+}
+
 // fileMode returns the fs.FileMode type bits for a directory entry's file
 // type.
 func fileMode(ftype uint8) fs.FileMode {
