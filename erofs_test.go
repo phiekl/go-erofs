@@ -1043,6 +1043,26 @@ func TestExtentFormats(t *testing.T) {
 	}
 }
 
+// TestFragmentWithoutPacked tests that a fragment of the inode of nid 0,
+// in an image without a packed inode, reports that there is no packed
+// inode, rather than taking the inode for the packed inode.
+func TestFragmentWithoutPacked(t *testing.T) {
+	le := binary.LittleEndian
+	img := make([]byte, 1<<12)
+	// The map header follows a 32-byte compact inode at 0, with one 16-byte
+	// extent record, the last, which maps the file to a fragment.
+	le.PutUint32(img[32:], 1)
+	le.PutUint16(img[36:], adviseExtents|adviseFragmentPcl|2<<1)
+	r := bytes.NewReader(img)
+	f := &FS{r: r, blkBits: 12, algs: 1 << compressLZ4}
+	f.packed = sharedData{fsys: f, what: "packed inode"}
+	vi := &inode{fsys: f, meta: r, isize: 32, layout: layoutCompressed, size: 4096, mode: modeRegular}
+	b := make([]byte, 8)
+	if _, err := (&dataReader{vi: vi}).ReadAt(b, 0); err == nil || !strings.Contains(err.Error(), "no packed inode") {
+		t.Errorf("read: %v, want no packed inode", err)
+	}
+}
+
 // flakyReader fails reads between lo and hi while fail is set.
 type flakyReader struct {
 	r      io.ReaderAt

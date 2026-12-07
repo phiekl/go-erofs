@@ -174,7 +174,9 @@ func (d *dataReader) readSome(p []byte, pos uint64) (int, error) {
 		clear(p)
 		return n, nil
 	case m.flags&mapFragment != 0:
-		if vi.nid == vi.fsys.packedNid {
+		// A packed nid of 0 means that there is no packed inode, which
+		// reading the fragment reports.
+		if vi.fsys.packedNid != 0 && vi.nid == vi.fsys.packedNid {
 			return 0, errCorrupt("a fragment of the packed inode")
 		}
 		if err := readFull(&vi.fsys.packed, p, int64(vi.z.fragmentOff+pos-m.la)); err != nil {
